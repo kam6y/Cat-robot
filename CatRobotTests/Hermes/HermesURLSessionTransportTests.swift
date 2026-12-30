@@ -129,6 +129,78 @@ final class HermesURLSessionTransportTests: XCTestCase {
         }
         XCTAssertTrue(recorder.requests.isEmpty)
     }
+
+    // MARK: - run の event stream
+
+    private func eventRequest(_ url: URL? = nil) -> HermesHTTPRequest {
+        HermesHTTPRequest(method: "GET", url: url ?? endpoint.appending(path: "v1/runs/run-1/events"),
+                          headers: ["Authorization": "Bearer k", "Accept": "text/event-stream"], body: nil, timeout: 30)
+    }
+
+    /// SSE を 1 行ずつ（CRLF も）渡し、stop が true を返した行で読むのをやめる。要求は同じ session に、鍵と Accept つきで届く。
+    func testEventLinesStopAtTheFirstMatchingLine() async throws {
+        let recorder = RecordedURLRequests()
+        let body = ": open\r\n\r\nid: 0\r\ndata: {\"event\": \"message.delta\"}\r\n\r\nid: 1\ndata: {\"event\": \"run.completed\"}\n\nid: 2\n"
+        HermesStubURLProtocol.install { request in
+            recorder.append(request)
+            return (200, ["Content-Type": "text/event-stream; charset=utf-8"], Data(body.utf8))
+        }
+        let seen = RecordedLines()
+        let stopped = try await makeTransport().readLines(eventRequest()) { line in
+            seen.append(line)
+            return line.contains("run.completed")
+        }
+        XCTAssertEqual(stopped, true)
+        XCTAssertEqual(seen.lines, [": open", "", "id: 0", #"data: {"event": "message.delta"}"#, "", "id: 1",
+                                    #"data: {"event": "run.completed"}"#])
+        XCTAssertEqual(recorder.requests.first?.url, URL(string: "https://hermes.example.test/p/robot/v1/runs/run-1/events"))
+        XCTAssertEqual(recorder.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer k")
+        XCTAssertEqual(recorder.requests.first?.value(forHTTPHeaderField: "Accept"), "text/event-stream")
+    }
+
+    /// 200 以外や SSE でない応答は stream として使わない（nil）。401 は接続の拒否として throw する。https 以外は送らない。
+    func testOnlyAnEventStreamResponseIsRead() async throws {
+        HermesStubURLProtocol.install { _ in (404, ["Content-Type": "application/json"], Data(#"{"error":{"code":"run_not_found"}}"#.utf8)) }
+        let missing = try await makeTransport().readLines(eventRequest()) { _ in true }
+        XCTAssertNil(missing)
+        HermesStubURLProtocol.install { _ in (200, ["Content-Type": "application/json"], Data("{}\n".utf8)) }
+        let notAStream = try await makeTransport().readLines(eventRequest()) { _ in true }
+        XCTAssertNil(notAStream, "a buffering proxy or another route that answers JSON is not an event stream")
+        HermesStubURLProtocol.install { _ in (401, [:], Data()) }
+        do {
+            _ = try await makeTransport().readLines(eventRequest()) { _ in true }
+            XCTFail("a refused key is reported like any other request")
+        } catch {
+            XCTAssertEqual(error as? HermesClientError, .unauthorized)
+        }
+        let recorder = RecordedURLRequests()
+        HermesStubURLProtocol.install { request in recorder.append(request); return (200, [:], Data()) }
+        do {
+            _ = try await makeTransport().readLines(eventRequest(URL(string: "http://hermes.example.test/v1/runs/run-1/events")!)) { _ in true }
+            XCTFail("plain http must never leave the device")
+        } catch {
+            XCTAssertEqual(error as? HermesClientError, .insecureEndpoint)
+        }
+        XCTAssertTrue(recorder.requests.isEmpty)
+    }
+
+    /// stream が先に終わったら false。1 行が上限を超えたら、読むのをやめて nil（poll に任せる）。
+    func testAnEndedOrOversizedEventStreamIsNotASignal() async throws {
+        HermesStubURLProtocol.install { _ in (200, ["Content-Type": "text/event-stream"], Data(": open\n\n".utf8)) }
+        let ended = try await makeTransport().readLines(eventRequest()) { _ in false }
+        XCTAssertEqual(ended, false)
+        let long = String(repeating: "a", count: HermesURLSessionTransport.maximumEventLineBytes + 1)
+        HermesStubURLProtocol.install { _ in (200, ["Content-Type": "text/event-stream"], Data(("data: " + long + "\n").utf8)) }
+        let oversized = try await makeTransport().readLines(eventRequest()) { _ in true }
+        XCTAssertNil(oversized)
+    }
+}
+
+private final class RecordedLines: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [String] = []
+    func append(_ line: String) { lock.withLock { storage.append(line) } }
+    var lines: [String] { lock.withLock { storage } }
 }
 
 

@@ -88,9 +88,122 @@ final class AudioTurnEndStateTests: XCTestCase {
         XCTAssertEqual(feed(speech: 1, silence: 7).count, 1)
     }
 
-    func testOnlyOneRequestPerPause() throws {
+    func testPendingFirstDecisionDoesNotStartAnotherInference() throws {
         _ = try requestAfterSpeechAndPause()
         XCTAssertTrue(feed(silence: 50).isEmpty)
+    }
+
+    func testIncompleteFirstDecisionRechecksAtNineteenSilentFramesOnlyOnce() throws {
+        let first = try requestAfterSpeechAndPause()
+        XCTAssertFalse(sut.accept(probability: 0.5, for: first, at: time))
+        XCTAssertTrue(feed(silence: 11).isEmpty)
+        let second = try XCTUnwrap(consume(0.1, sample: 0.25))
+        XCTAssertEqual(second.requestedAt - first.requestedAt, 0.384, accuracy: 0.0001)
+        XCTAssertEqual(second.samples.last, 0.25)
+        XCTAssertFalse(sut.accept(probability: 0.2, for: second, at: time))
+        XCTAssertTrue(feed(silence: 50).isEmpty)
+    }
+
+    func testCompleteFirstDecisionNeedsNoRecheck() throws {
+        let first = try requestAfterSpeechAndPause()
+        XCTAssertTrue(sut.accept(probability: 0.9, for: first, at: time))
+        XCTAssertTrue(feed(silence: 50).isEmpty)
+    }
+
+    func testInvalidCompletionTimeDoesNotAllowARecheck() throws {
+        for offset: TimeInterval in [.nan, .infinity, -0.01] {
+            sut.reset()
+            let first = try requestAfterSpeechAndPause()
+            XCTAssertFalse(sut.accept(probability: 0.3, for: first, at: first.requestedAt + offset))
+            XCTAssertTrue(feed(silence: 12).isEmpty, "time offset \(offset)")
+        }
+    }
+
+    func testInvalidThresholdDoesNotCountAsAnIncompleteDecision() throws {
+        for threshold: Float in [.nan, .infinity, -0.1, 1.1] {
+            sut = AudioTurnEndState(configuration: .init(completeProbability: threshold))
+            let first = try requestAfterSpeechAndPause()
+            XCTAssertFalse(sut.accept(probability: 0.3, for: first, at: time))
+            XCTAssertTrue(feed(silence: 12).isEmpty, "threshold \(threshold)")
+        }
+    }
+
+    func testResumingSpeechCancelsTheRecheckAndStartsANewPause() throws {
+        let first = try requestAfterSpeechAndPause()
+        XCTAssertFalse(sut.accept(probability: 0.4, for: first, at: time))
+        XCTAssertTrue(feed(silence: 11).isEmpty)
+        XCTAssertTrue(feed(speech: 1, silence: 6).isEmpty)
+        let next = try XCTUnwrap(consume(0.1))
+        XCTAssertGreaterThan(next.revision, first.revision)
+        XCTAssertTrue(sut.accept(probability: 0.9, for: next, at: time))
+        XCTAssertTrue(feed(silence: 20).isEmpty)
+    }
+
+    /// 初回の未完の結果が 19 フレームより後に届いても、今の無音の新しい音声で 1 回だけ判定し直す。
+    func testALateIncompleteFirstDecisionRechecksOnFreshAudioOnce() throws {
+        let first = try requestAfterSpeechAndPause()
+        XCTAssertTrue(feed(silence: 20).isEmpty, "no recheck while the first decision is undecided")
+        XCTAssertFalse(sut.accept(probability: 0.3, for: first, at: time))
+        let second = try XCTUnwrap(consume(0.1, sample: 0.25))
+        XCTAssertTrue(second.isRecheck)
+        XCTAssertEqual(second.samples.last, 0.25)
+        XCTAssertEqual(second.requestedAt, time)
+        XCTAssertTrue(sut.accept(probability: 0.9, for: second, at: time))
+        XCTAssertTrue(feed(silence: 30).isEmpty)
+    }
+
+    /// 初回が完了なら、窓に間に合わず遅れて届いても、もう判定しない（無音の fallback に任せる）。
+    func testALateCompleteFirstDecisionDoesNotRecheck() throws {
+        let first = try requestAfterSpeechAndPause()
+        XCTAssertTrue(feed(silence: 20).isEmpty)
+        XCTAssertFalse(sut.accept(probability: 0.9, for: first, at: time), "too late to close on")
+        XCTAssertTrue(feed(silence: 30).isEmpty)
+    }
+
+    /// 初回が未完と出た後に、同じ要求が窓の中で完了として受け入れられたら、判定し直さない。
+    func testAnAcceptedFirstDecisionAfterAnIncompleteOneNeedsNoRecheck() throws {
+        let first = try requestAfterSpeechAndPause()
+        XCTAssertFalse(sut.accept(probability: 0.5, for: first, at: time))
+        XCTAssertTrue(sut.accept(probability: 0.5001, for: first, at: time))
+        XCTAssertTrue(feed(silence: 30).isEmpty)
+    }
+
+    /// 同じ timestamp の chunk でも、初回の結果を再判定の答えとして受け入れない。
+    func testTheFirstResultCannotAnswerTheRecheckWithTheSameTimestamp() throws {
+        let at: TimeInterval = 2.0
+        var requests: [AudioTurnEndRequest] = []
+        for _ in 0..<16 { _ = sut.consume(samples: frame(), speechProbability: 0.9, at: at) }
+        for _ in 0..<7 {
+            if let request = sut.consume(samples: frame(), speechProbability: 0.1, at: at) { requests.append(request) }
+        }
+        let first = try XCTUnwrap(requests.first)
+        XCTAssertFalse(sut.accept(probability: 0.2, for: first, at: at))
+        for _ in 0..<12 {
+            if let request = sut.consume(samples: frame(), speechProbability: 0.1, at: at) { requests.append(request) }
+        }
+        XCTAssertEqual(requests.count, 2)
+        let second = try XCTUnwrap(requests.last)
+        XCTAssertEqual(second.requestedAt, first.requestedAt)
+        XCTAssertFalse(sut.accept(probability: 0.9, for: first, at: at))
+        XCTAssertTrue(sut.accept(probability: 0.9, for: second, at: at))
+    }
+
+    /// 前の休止の初回の結果では、次の休止を判定し直さない。次の休止は自分の初回の結果を待つ。
+    func testAResultFromAnEarlierPauseDoesNotUnlockTheNextRecheck() throws {
+        let earlier = try requestAfterSpeechAndPause()
+        let next = try XCTUnwrap(feed(speech: 1, silence: 7).first)
+        XCTAssertFalse(sut.accept(probability: 0.2, for: earlier, at: time))
+        XCTAssertTrue(feed(silence: 20).isEmpty, "the next pause's own first decision is still undecided")
+        XCTAssertFalse(sut.accept(probability: 0.2, for: next, at: time))
+        XCTAssertNotNil(consume(0.1))
+    }
+
+    /// reset したら、判定し直しの予定も消える。
+    func testResetDropsThePlannedRecheck() throws {
+        let first = try requestAfterSpeechAndPause()
+        XCTAssertFalse(sut.accept(probability: 0.3, for: first, at: time))
+        sut.reset()
+        XCTAssertTrue(feed(silence: 30).isEmpty)
     }
 
     func testResumedSpeechAdvancesRevisionAndAllowsANewRequest() throws {

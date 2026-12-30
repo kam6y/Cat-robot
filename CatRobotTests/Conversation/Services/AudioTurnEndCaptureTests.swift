@@ -4,6 +4,61 @@ import XCTest
 
 @MainActor
 final class AudioTurnEndCaptureTests: XCTestCase {
+    func testRecheckClosesOnceAndSendsOnlyTheFinalTranscript() async throws {
+        let scorer = TestCompletionScorer(block: false, fail: false, firstProbability: 0.3)
+        let h = try AudioCaptureHarness(scorerOverride: scorer)
+        defer { h.capture.cancel() }
+        await h.feed(1, frames: 16)
+        await h.feed(0, frames: 7)
+        let firstFinished = await eventually { h.observations.count == 1 }
+        XCTAssertTrue(firstFinished)
+        XCTAssertTrue(h.signals.isEmpty)
+        await h.feed(0, frames: 12)
+        let closed = await eventually { h.signals.count == 1 }
+        XCTAssertTrue(closed)
+        let endpoint = try XCTUnwrap(h.signals.first)
+        XCTAssertEqual(h.observations.map(\.accepted), [false, true])
+
+        let conversation = ConversationHarness(recognizerTail: .finalized("ねこ、それはしないで"))
+        await conversation.sut.startConversation()
+        await conversation.emit(.provisional("ねこ、それはして"), at: endpoint.requestedAt)
+        await conversation.recognizer.emit(.audioEnded(endpoint))
+        let replied = await conversation.waitUntil {
+            await conversation.reply.prompts.count == 1 && conversation.sut.viewState.phase == .listening
+        }
+        XCTAssertTrue(replied)
+        let prompts = await conversation.reply.prompts
+        XCTAssertEqual(prompts, ["ねこ、それはしないで"])
+        await conversation.sut.shutdown()
+        await h.feed(0, frames: 24)
+        XCTAssertEqual(scorer.calls, 2)
+        XCTAssertEqual(h.signals.count, 1)
+    }
+
+    /// 初回の推論が返るまでは判定し直さない。遅れて未完と返ったら、次の音声で 1 回だけ判定し直して閉じる。
+    func testALateIncompleteFirstDecisionRechecksOnceAfterItReturns() async throws {
+        let scorer = TestCompletionScorer(block: true, fail: false, firstProbability: 0.3)
+        let h = try AudioCaptureHarness(scorerOverride: scorer)
+        defer { h.capture.cancel() }
+        await h.feed(1, frames: 16)
+        await h.feed(0, frames: 7)
+        let started = await eventually { scorer.started }
+        XCTAssertTrue(started)
+        await h.feed(0, frames: 20)
+        XCTAssertEqual(scorer.calls, 1, "no recheck while the first decision is running")
+        scorer.release()
+        let firstFinished = await eventually { h.observations.count == 1 }
+        XCTAssertTrue(firstFinished)
+        XCTAssertTrue(h.signals.isEmpty)
+        await h.feed(0, frames: 1)
+        let closed = await eventually { h.signals.count == 1 }
+        XCTAssertTrue(closed)
+        XCTAssertEqual(h.observations.map(\.accepted), [false, true])
+        await h.feed(0, frames: 24)
+        XCTAssertEqual(scorer.calls, 2)
+        XCTAssertEqual(h.signals.count, 1)
+    }
+
     func testANewPauseIsInferredAfterAnOlderBlockedDecisionFinishes() async throws {
         let h = try AudioCaptureHarness(blockModel: true)
         await h.feed(1, frames: 16); await h.feed(0, frames: 7)
@@ -517,7 +572,12 @@ private final class TestCompletionScorer: AudioTurnScoring, @unchecked Sendable 
     private var didFinish = false
     private var receivedCount = 0
     private var callCount = 0
-    init(block: Bool, fail: Bool) { blocked = block; self.fail = fail }
+    private let firstProbability: Float
+    init(block: Bool, fail: Bool, firstProbability: Float = 0.9) {
+        blocked = block
+        self.fail = fail
+        self.firstProbability = firstProbability
+    }
     var started: Bool { condition.withLock { didStart } }
     var finished: Bool { condition.withLock { didFinish } }
     var inputCount: Int { condition.withLock { receivedCount } }
@@ -529,6 +589,6 @@ private final class TestCompletionScorer: AudioTurnScoring, @unchecked Sendable 
         while blocked { condition.wait() }
         didFinish = true
         if fail { throw AudioTurnModelError.unavailable }
-        return 0.9
+        return callCount == 1 ? firstProbability : 0.9
     }
 }

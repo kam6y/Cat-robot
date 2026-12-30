@@ -1,4 +1,6 @@
+import AVFAudio
 import Foundation
+import UIKit
 import XCTest
 @testable import CatRobot
 
@@ -31,6 +33,10 @@ actor HermesConversationFaultTransport: HermesTransport {
         submissions = []
         accepted = []
     }
+    func readLines(_ request: HermesHTTPRequest, until stop: @Sendable (String) -> Bool) async throws -> Bool? {
+        try await upstream.readLines(request, until: stop)
+    }
+
     func send(_ request: HermesHTTPRequest) async throws -> HermesHTTPResponse {
         // A stop request observation is not a stop ACK or proof of termination.
         if request.method == "POST", request.url.path.hasSuffix("/stop") { proof.stopObserved = true }
@@ -142,6 +148,109 @@ final class HermesConversationLiveTests: XCTestCase {
         if let served { XCTAssertEqual(served, model.id) }
         print("HERMES_MODEL_LIVE requested=\(model.id) effort=\(effort?.rawValue ?? "default") acknowledged=\(acknowledged ?? "not reported") served=\(served ?? "not reported")")
 #endif
+    }
+
+    /// Times an already transcribed utterance through real audio playback. Each sample uses a fresh
+    /// server session and the phone's selected model/voice. Only a generated blue square can be sent.
+    func testSavedConnectionReplyLatency() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["HERMES_LATENCY_LIVE"] == "1", env["HERMES_CONVERSATION_LIVE"] == "1" else {
+            throw XCTSkip("Opt in to the saved-connection latency benchmark")
+        }
+        let settings = HermesConnectionSettings()
+        let savedConnection = await settings.connection()
+        let connection = try XCTUnwrap(savedConnection, "実機に Hermes の接続先とキーが必要です")
+        let options = settings.models.options(for: connection.origin)
+        let resources = try XCTUnwrap(Bundle.main.resourceURL)
+        let engine = SupertonicEngine(root: resources.appendingPathComponent("Supertonic"),
+                                      manifest: resources.appendingPathComponent("supertonic-manifest.json"))
+        let preset = SpeechVoiceSettings().selected
+        let speaker = SupertonicSentenceSpeaker(engine: engine, voice: { preset })
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let photo = UIGraphicsImageRenderer(size: CGSize(width: 256, height: 256), format: format)
+            .jpegData(withCompressionQuality: 0.75) { context in
+                UIColor.blue.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 256, height: 256))
+            }
+        try await ResponseLatencyDeviceBenchmark.waitForForeground()
+        let screenWasHeld = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer { UIApplication.shared.isIdleTimerDisabled = screenWasHeld }
+        let audio = AVAudioSession.sharedInstance()
+        try audio.setCategory(.playback)
+        try audio.setActive(true)
+        defer { try? audio.setActive(false) }
+        try await speaker.prepare()
+        for try await _ in try await speaker.speak("こんにちは。") {}
+
+        for sample in 1...3 {
+            for asksToLook in (sample.isMultiple(of: 2) ? [true, false] : [false, true]) {
+                let sink = RecordingReplyTraceSink()
+                let trace = ReplyTrace(sink: sink, now: { ProcessInfo.processInfo.systemUptime })
+                let service = HermesConversationService(connection: { connection }, runOptions: { _ in options },
+                    transport: settings.transport, records: InMemoryHermesSessionRecordStore(), deviceActions: { actions in
+                        guard actions.look == true else { return HermesDeviceFeedback() }
+                        return await ReplyTraceContext.withTool(.look) {
+                            HermesDeviceFeedback(cameraMessage: "前面カメラのテスト画像です。", jpeg: photo)
+                        }
+                    })
+                let prompt: String
+                if env["HERMES_LATENCY_MULTISENTENCE"] == "1" {
+                    prompt = asksToLook ? "目の前を見て。最初の一文で色を答え、その色から連想するものをあと二文で教えて。"
+                                        : "「こんにちは。」で始めて、そのあと朝の挨拶を二文続けて話して。"
+                } else {
+                    prompt = asksToLook ? "目の前を見て、何色か一言で答えて。" : "短く「こんにちは」と一言だけ挨拶して。"
+                }
+                let playback = ReplyPlaybackCoordinator(reply: service, speaker: speaker, motion: NoopRobotMotionController())
+                let answer = try await playback.run(prompt: prompt, trace: trace) { _ in }
+                if asksToLook {
+                    XCTAssertTrue(["青", "あお", "ブルー"].contains(where: answer.contains), "the answer must identify the test image")
+                }
+                let events = sink.events
+                let photos = events.filter { $0.point == .toolStarted && $0.tool == .look }.count
+                XCTAssertEqual(photos, asksToLook ? 1 : 0, "compare only turns with matching photo behavior")
+                let start = try XCTUnwrap(events.first { $0.point == .request }?.at)
+                let caption = try XCTUnwrap(events.first { $0.point == .firstCaption }?.at)
+                let final = try XCTUnwrap(events.first { $0.point == .streamFinished }?.at)
+                let voice = try XCTUnwrap(events.first { $0.point == .speechStarted }?.at)
+                print("HERMES_REPLY_LATENCY sample=\(sample) photos=\(photos) replyMS=\(Int((caption - start) * 1000)) voiceMS=\(Int((voice - start) * 1000)) finalMS=\(Int((final - start) * 1000))")
+                let runTools: [ReplyTraceTool?] = asksToLook ? [nil, .look] : [nil]
+                for tool in runTools {
+                    func time(_ point: ReplyTracePoint) -> TimeInterval? {
+                        events.first { $0.point == point && $0.tool == tool }?.at
+                    }
+                    let post = try XCTUnwrap(time(.hermesPostStarted))
+                    let accepted = try XCTUnwrap(time(.hermesRunAccepted))
+                    let firstLine = time(.hermesFirstEventLine)
+                    let openMS = firstLine.map { String(Int(($0 - accepted) * 1000)) } ?? "missing"
+                    let delta = time(.hermesFirstDelta)
+                    let rawMS = delta.map { String(Int(($0 - accepted) * 1000)) } ?? "missing"
+                    print("HERMES_FIRST_TEXT sample=\(sample) photos=\(photos) leg=\(tool == nil ? "initial" : "photo") postAtMS=\(Int((post - start) * 1000)) acceptedAfterPostMS=\(Int((accepted - post) * 1000)) firstLineAfterAcceptMS=\(openMS) deltaAfterAcceptMS=\(rawMS)")
+                }
+            }
+        }
+    }
+
+    /// A fixed request checks the gesture instructions against the saved model without moving hardware.
+    func testSavedConnectionGestureInstructions() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["HERMES_LATENCY_LIVE"] == "1", env["HERMES_CONVERSATION_LIVE"] == "1" else {
+            throw XCTSkip("Opt in to the saved-connection latency benchmark")
+        }
+        let settings = HermesConnectionSettings()
+        let savedConnection = await settings.connection()
+        let connection = try XCTUnwrap(savedConnection)
+        let options = settings.models.options(for: connection.origin)
+        let device = DeviceActionRecorder(HermesDeviceFeedback())
+        let service = HermesConversationService(connection: { connection }, runOptions: { _ in options },
+            transport: settings.transport, records: InMemoryHermesSessionRecordStore(), deviceActions: device.perform)
+        let replies = try await collect(try await service.streamReply(to: "小さく一度うなずいて、嬉しい顔で返事して。"))
+        let actions = await device.plans
+        XCTAssertEqual(actions.compactMap { $0.moveHead?.gesture }, ["nod"])
+        XCTAssertEqual(actions.compactMap { $0.express?.expression }, ["happy"])
+        XCTAssertFalse(actions.contains { $0.look == true })
+        XCTAssertFalse(replies.last?.isEmpty ?? true)
     }
 
     func testNormalConversationLifecycle() async throws {
@@ -405,6 +514,10 @@ private actor ModelChoiceLiveTransport: HermesTransport {
     private(set) var sent: Selection?
     private(set) var acknowledged: String?
     private(set) var served: String?
+
+    func readLines(_ request: HermesHTTPRequest, until stop: @Sendable (String) -> Bool) async throws -> Bool? {
+        try await upstream.readLines(request, until: stop)
+    }
 
     func send(_ request: HermesHTTPRequest) async throws -> HermesHTTPResponse {
         if request.method == "POST", request.url.path == "/v1/runs", let body = request.body,

@@ -13,10 +13,9 @@ final class SentenceReplyPlayback {
     }
     func run(prompt: String, trace: ReplyTrace?, onUpdate: @escaping @MainActor @Sendable (ReplyPlaybackUpdate) -> Void) async throws -> String {
         let channel = SpeechSentenceChannel()
-        // These are cumulative snapshots, not sentences: replacing an unread
-        // snapshot retains its text in the newer one. Observe upstream failure
-        // independently of the bounded sentence queue's playback backpressure.
-        let snapshots = AsyncThrowingStream<String, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        // Text accumulates within a segment. A newer segment or the final answer may supersede unread text.
+        // Observe upstream failure independently of the bounded speech queue.
+        let snapshots = AsyncThrowingStream<ReplyDraft, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
         trace?.mark(.request)
         do {
             let final = try await withThrowingTaskGroup(of: String?.self) { group in
@@ -65,33 +64,62 @@ final class SentenceReplyPlayback {
             throw failure?.outcome == .speechFailure ? ConversationServiceError.speechSynthesisFailed : .modelGenerationFailed
         }
     }
-    private func produce(_ prompt: String, _ snapshots: AsyncThrowingStream<String, Error>.Continuation, _ trace: ReplyTrace?,
+    private func produce(_ prompt: String, _ snapshots: AsyncThrowingStream<ReplyDraft, Error>.Continuation, _ trace: ReplyTrace?,
                          _ onUpdate: @MainActor @Sendable (ReplyPlaybackUpdate) -> Void) async throws -> String {
-        let stream = try await reply.streamReply(to: prompt)
         var final = ""
-        for try await snapshot in stream {
+        func receive(_ draft: ReplyDraft) throws {
             try Task.checkCancellation()
-            // Keep the latest cumulative snapshot bounded even if playback stalls.
-            guard snapshot.count <= 2000 else { throw ConversationServiceError.inputTooLong }
-            final = snapshot
-            onUpdate(.caption(snapshot))
-            if !snapshot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { trace?.mark(.firstCaption) }
-            snapshots.yield(snapshot)
+            let text: String
+            switch draft {
+            case .provisional(_, let value):
+                guard value.count <= 2000 else { return }
+                text = value
+            case .confirmed(let value):
+                guard value.count <= 2000 else { throw ConversationServiceError.inputTooLong }
+                final = value
+                text = value
+            }
+            show(text, trace, onUpdate)
+            snapshots.yield(draft)
+        }
+        if let drafts = try await reply.streamReplyDrafts(to: prompt) {
+            for try await draft in drafts { try receive(draft) }
+        } else {
+            let stream = try await reply.streamReply(to: prompt)
+            for try await snapshot in stream { try receive(.confirmed(snapshot)) }
         }
         try Task.checkCancellation()
         guard !final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ConversationServiceError.modelGenerationFailed }
         trace?.mark(.streamFinished, outcome: .success)
         return final
     }
-    private func enqueue(_ snapshots: AsyncThrowingStream<String, Error>, _ channel: SpeechSentenceChannel, _ trace: ReplyTrace?) async throws {
+    private func show(_ text: String, _ trace: ReplyTrace?, _ onUpdate: @MainActor @Sendable (ReplyPlaybackUpdate) -> Void) {
+        onUpdate(.caption(text))
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { trace?.mark(.firstCaption) }
+    }
+    /// Confirmed snapshots keep the stable-prefix rules. Once a provisional draft arrives, its complete sentences are spoken
+    /// early and the confirmed reply is reconciled after the stream ends (only the sentences not already heard).
+    private func enqueue(_ snapshots: AsyncThrowingStream<ReplyDraft, Error>, _ channel: SpeechSentenceChannel, _ trace: ReplyTrace?) async throws {
         var buffer = ReplySentenceStreamBuffer()
         var final = ""
         var pending: Task<Void, Never>?
         var candidateKey: String?
+        var early = ProvisionalReplySpeech()
+        var heardDraft = false
         do {
-            for try await snapshot in snapshots {
+            for try await draft in snapshots {
                 try Task.checkCancellation()
-                final = snapshot
+                let snapshot: String
+                switch draft {
+                case .provisional(let segment, let text):
+                    heardDraft = true
+                    try await commit(early.receive(segment: segment, text: text), to: channel, trace: trace)
+                    continue
+                case .confirmed(let text):
+                    final = text
+                    guard !heardDraft else { continue }
+                    snapshot = text
+                }
                 if reply.supportsStableReplyPrefix {
                     let sentences = try buffer.receive(snapshot)
                     if buffer.preparationCandidate != nil {
@@ -120,7 +148,11 @@ final class SentenceReplyPlayback {
             pending?.cancel()
             await pending?.value
             try Task.checkCancellation()
-            try await commit(buffer.receive(final, final: true), to: channel, trace: trace)
+            if heardDraft {
+                try await commit(early.reconcile(final), to: channel, trace: trace)
+            } else {
+                try await commit(buffer.receive(final, final: true), to: channel, trace: trace)
+            }
             await channel.finish()
         } catch {
             pending?.cancel()

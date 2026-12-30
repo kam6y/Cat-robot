@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class AppCompositionTests: XCTestCase {
-    func testLiveReplyUsesHermesExpressionAtSpeechStartAndKeepsSpeakingWithADisconnectedNeck() async throws {
+    func testLiveReplyShowsHermesExpressionBeforeSpeechAndKeepsSpeakingWithADisconnectedNeck() async throws {
         let defaults = UserDefaults(suiteName: "composition-device-\(UUID().uuidString)")!
         let keys = HermesKeyStoresFake()
         let answer = """
@@ -30,7 +30,7 @@ final class AppCompositionTests: XCTestCase {
         let posts = await server.runPosts
         XCTAssertEqual(posts.count, 1)
         XCTAssertEqual(speech, "こんにちは。", "an unavailable neck does not interrupt the spoken reply")
-        XCTAssertNil(dependencies.faceExpressions.heldExpression)
+        XCTAssertEqual(dependencies.faceExpressions.heldExpression, .happy, "the face responds as soon as the directive arrives")
         dependencies.replyTurnObserver.speechStarted(turn)
         XCTAssertEqual(dependencies.faceExpressions.heldExpression, .happy)
         await dependencies.serviceTeardown()

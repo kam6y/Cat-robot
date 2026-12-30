@@ -13,7 +13,11 @@ struct ExpressTool: Tool {
     }
 
     private let expressions: any FaceExpressionControlling
-    init(expressions: any FaceExpressionControlling) { self.expressions = expressions }
+    private let startsBeforeSpeech: Bool
+    init(expressions: any FaceExpressionControlling, startsBeforeSpeech: Bool = false) {
+        self.expressions = expressions
+        self.startsBeforeSpeech = startsBeforeSpeech
+    }
 
     func call(arguments: Arguments) async throws -> String {
         return await ReplyTraceContext.withTool(.express) {
@@ -21,7 +25,7 @@ struct ExpressTool: Tool {
                 return "この返答の表情は変更できません"
             }
             let request = FaceExpressionRequest(expression: .normalized(arguments.expression),
-                                                holdSeconds: arguments.hold_seconds ?? 3)
+                                                holdSeconds: arguments.hold_seconds ?? 3, startsBeforeSpeech: startsBeforeSpeech)
             let result = await MainActor.run {
                 Task.isCancelled ? FaceExpressionReservationResult.invalidated : expressions.reserve(request, for: turn)
             }

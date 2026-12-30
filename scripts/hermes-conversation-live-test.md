@@ -80,3 +80,15 @@ python3 -m unittest discover -s scripts -p test_run_hermes_conversation_live_tes
 # After normal project generation, select HermesConversationLiveSupportTests in Xcode.
 # HermesConversationLiveTests skips unless the dedicated runner explicitly opts in.
 ```
+
+## 返事の音声開始を測る
+
+実機のテストターゲットで `HERMES_CONVERSATION_LIVE=1` と `HERMES_LATENCY_LIVE=1` を設定し、`HermesConversationLiveTests/testSavedConnectionReplyLatency` を実行します。iPhone に保存した接続先、モデル、推論強度、声を使います。音声合成を一度準備した後、短い挨拶と合成画像の色を尋ねる発話を各 3 回送ります。サーバーには試行ごとに独立したテスト会話ができます。アプリで利用中の会話は引き継ぎません。
+
+複数文の応答を比較するときは `HERMES_LATENCY_MULTISENTENCE=1` を加えます。テスト出力の `HERMES_REPLY_LATENCY` は、文字入力の確定を起点にした最初の本文（`replyMS`）、音声の再生開始（`voiceMS`）、最終回答の受信（`finalMS`）までのミリ秒です。`photos=1` は合成した青い JPEG を使った試行です。マイクと実際の撮影にかかる時間は含みません。
+
+`HERMES_FIRST_TEXT` は、同じ起点から送信開始までの `postAtMS`、送信から Hermes の受付応答までの `acceptedAfterPostMS`、受付から最初の空でないテキスト差分を端末が受け取るまでの `deltaAfterAcceptMS` を記録します。差分には端末への動作指示も含みます。ストリームで差分が届かず最終回答で表示した場合は `missing` です。`leg=initial` が発話、`leg=photo` が撮影結果を送った要求です。
+
+`firstLineAfterAcceptMS` は受付からイベントストリームの最初の1行までです。Hermes が最初に送る接続開始コメントも数えるため、ストリームが読み始められた時点と本文の到着を区別できます。
+
+同じ環境の `testSavedConnectionGestureInstructions` では、「小さく一度うなずいて、嬉しい顔で返事して」と依頼して、Hermes が選んだ首と表情の指示を検証します。動作はテスト内で記録します。

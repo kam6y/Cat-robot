@@ -96,7 +96,29 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
     }
     func prewarm() async {}
 
+    /// 確定した返事だけを流す。確定前の文字は出さないが、早い動作と写真はどちらの出口でも同じに動く。
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
+        let turn = try await beginTurn(utterance)
+        let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream()
+        continuation.onTermination = stopOnCancel(turn.operation)
+        launch(turn, into: HermesReplySink(provisional: nil, confirmed: { continuation.yield($0) },
+                                           finish: { continuation.finish(throwing: $0) }))
+        return stream
+    }
+
+    /// 確定前の本文（run の event stream の差分のうち話してよい部分）と、最後に確定した返事を流す。
+    func streamReplyDrafts(to utterance: String) async throws -> AsyncThrowingStream<ReplyDraft, Error>? {
+        let turn = try await beginTurn(utterance)
+        // Each segment is cumulative. A new segment can supersede unread text; the final answer is always last.
+        let (stream, continuation) = AsyncThrowingStream<ReplyDraft, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        continuation.onTermination = stopOnCancel(turn.operation)
+        launch(turn, into: HermesReplySink(provisional: { continuation.yield(.provisional(segment: $0, text: $1)) },
+                                           confirmed: { continuation.yield(.confirmed($0)) },
+                                           finish: { continuation.finish(throwing: $0) }))
+        return stream
+    }
+
+    private func beginTurn(_ utterance: String) async throws -> HermesTurnStart {
         try Task.checkCancellation()
         let requestedEpoch = epoch
         if active?.isCancelled == true {
@@ -130,24 +152,43 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         let operation = HermesReplyOperation(client: client(current), connection: current, selection: selected,
                                              options: options)
         active = operation
-        let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream()
-        continuation.onTermination = { [weak self] termination in
+        return HermesTurnStart(prompt: prompt, start: start, operation: operation)
+    }
+
+    private nonisolated func stopOnCancel<Element: Sendable>(_ operation: HermesReplyOperation)
+        -> @Sendable (AsyncThrowingStream<Element, Error>.Continuation.Termination) -> Void {
+        { [weak self] termination in
             if case .cancelled = termination {
                 operation.cancel()
                 Task { await self?.scheduleStop(for: operation) }
             }
         }
-        generation = Task { await self.generate(prompt, key: self.makeIdempotencyKey(), operation: operation,
-                                                 startingAt: start, into: continuation) }
-        return stream
+    }
+
+    private func launch(_ turn: HermesTurnStart, into sink: HermesReplySink) {
+        generation = Task { await self.generate(turn.prompt, key: self.makeIdempotencyKey(), operation: turn.operation,
+                                                 startingAt: turn.start, into: sink) }
     }
 
     private func generate(_ prompt: String, key: UUID, operation: HermesReplyOperation,
-                          startingAt start: Date, into continuation: AsyncThrowingStream<String, Error>.Continuation) async {
+                          startingAt start: Date, into sink: HermesReplySink) async {
         let deadline = start.addingTimeInterval(turnLimit)
         let timer = Task { [weak self, clock] in
             do { try await clock.sleepUntilTurnDeadline(deadline) } catch { return }
-            await self?.expire(operation, into: continuation)
+            await self?.expire(operation, into: sink)
+        }
+        let drafts = HermesProvisionalSpeech(emit: sink.provisional, speaksControl: deviceActions != nil)
+        let early = HermesEarlyDevice()
+        if let deviceActions {
+            drafts.onControl { [weak self, weak drafts] actions in
+                guard let self, let drafts else { return }
+                early.offer(actions, device: { parts in
+                    try await self.performDevice(parts, perform: deviceActions, for: operation, startingAt: start)
+                }, photo: { feedback in
+                    // Hermes queues the runs of one session, so the photo is sent while the first run is still finishing.
+                    try await self.answerPhoto(feedback, for: operation, startingAt: start, drafts: drafts, speculative: true)
+                })
+            }
         }
         defer {
             timer.cancel()
@@ -158,64 +199,109 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             let input = HermesTurnLeg(input: prompt, image: nil, key: key,
                                       instructions: deviceActions == nil ? HermesConversationInstructions.persona
                                                                          : HermesConversationInstructions.devicePersona)
-            var output = try await submitAndAwait(input, for: operation, startingAt: start)
+            var output = try await submitAndAwait(input, for: operation, startingAt: start, drafts: drafts, controls: true)
+            var adoptedPhoto = false
             if let control = try HermesDeviceActions.parse(output) {
                 guard let deviceActions else { throw ConversationServiceError.modelGenerationFailed }
-                let feedback = try await performDevice(control.actions, perform: deviceActions, for: operation, startingAt: start)
+                // A photo answer the confirmed directive does not keep is no longer heard.
+                if control.actions.look != true { drafts.close() }
+                // Only the parts the streamed directives did not already run are run now (per part: look, neck, face).
+                let done = try await early.finish(keeping: control.actions)
+                let rest = control.actions.subtracting(done)
                 if control.actions.look == true {
-                    output = try await submitAndAwait(followUp(with: feedback), for: operation, startingAt: start)
+                    var feedback: HermesDeviceFeedback?
+                    if !rest.isEmpty { feedback = try await performDevice(rest, perform: deviceActions, for: operation, startingAt: start) }
+                    if rest.look == true, let feedback {
+                        output = try await answerPhoto(feedback, for: operation, startingAt: start, drafts: drafts)
+                    } else {
+                        guard let answer = try await early.answer() else { throw ConversationServiceError.modelGenerationFailed }
+                        output = answer
+                        adoptedPhoto = true
+                    }
                     guard try HermesDeviceActions.parse(output) == nil else { throw ConversationServiceError.modelGenerationFailed }
                 } else {
+                    if !rest.isEmpty { _ = try await performDevice(rest, perform: deviceActions, for: operation, startingAt: start) }
                     output = control.speech
                 }
+            } else {
+                // Streamed directives the confirmed reply does not keep are not continued (what already moved stays).
+                drafts.close()
+                await early.cancel()
             }
+            // A photo run the confirmed reply did not use (its directive dropped the look) is stopped, not left running.
+            scheduleStop(for: operation)
             guard await withinDeadline(start) else { throw ConversationServiceError.replyTimedOut }
             guard isCurrent(operation.selection), operation.claimAdoption() else { throw ConversationServiceError.cancelled }
-            continuation.yield(Self.speechPrefix(output))
+            if adoptedPhoto, let key = operation.speculativePhotoID, var selected = record {
+                selected.unadoptedPhotoIDs?.removeAll { $0 == key }
+                if selected.unadoptedPhotoIDs?.isEmpty == true { selected.unadoptedPhotoIDs = nil }
+                await enqueueSave(selected).value
+                guard isCurrent(operation.selection), operation.claimAdoption() else { throw ConversationServiceError.cancelled }
+            }
+            sink.confirmed(Self.speechPrefix(output))
             setState(.ready)
-            continuation.finish()
+            sink.finish(nil)
         } catch {
+            drafts.close()
+            await early.cancel()
+            scheduleStop(for: operation)
             let onTime = await withinDeadline(start)
             if !onTime || error as? ConversationServiceError == .replyTimedOut {
-                expire(operation, into: continuation)
+                expire(operation, into: sink)
             }
-            continuation.finish(throwing: operation.isCancelled ? ConversationServiceError.cancelled : error)
+            sink.finish(operation.isCancelled ? ConversationServiceError.cancelled : error)
         }
     }
 
     /// 受理が不明な POST だけ同じ入力とキーで再送し、受理された run の終端を待つ。
-    private func submitAndAwait(_ leg: HermesTurnLeg, for operation: HermesReplyOperation, startingAt start: Date) async throws -> String {
+    /// keepsReceipt（早く送る写真の続き）は、取り消されても送信中の要求を受領まで続ける。受け付けた run は、その場で stop する。
+    private func submitAndAwait(_ leg: HermesTurnLeg, for operation: HermesReplyOperation, startingAt start: Date,
+                                drafts: HermesProvisionalSpeech, controls: Bool = false,
+                                keepsReceipt: Bool = false) async throws -> String {
         let connection = operation.connection
         guard isCurrent(operation.selection), !operation.isCancelled else { throw ConversationServiceError.cancelled }
         try ensureNotRefused(connection)
         pendingSubmissions.insert(ObjectIdentifier(operation))
-        await updateRecord(for: operation) { $0.hasUncertainSubmission = true }
+        await updateRecord(for: operation) { record in
+            record.hasUncertainSubmission = true
+            if isCurrent(operation.selection), operation.speculativePhotoID == leg.key {
+                record.unadoptedPhotoIDs = (record.unadoptedPhotoIDs ?? []) + [leg.key]
+            }
+        }
         var hadUncertainAttempt = false
+        let trace = ReplyTraceContext.current
+        let traceTool: ReplyTraceTool? = controls ? nil : .look
         let accepted: HermesRunHandle
         do {
             while true {
                 guard !operation.isCancelled else { throw ConversationServiceError.cancelled }
                 guard await withinDeadline(start) else { throw ConversationServiceError.replyTimedOut }
                 guard isCurrent(operation.selection), !operation.isCancelled else { throw ConversationServiceError.cancelled }
+                // A dismissed photo answer starts no new attempt (a request already on the wire still returns its receipt).
+                try Task.checkCancellation()
+                try operation.checkRefusal()
                 try ensureNotRefused(connection)
                 if !hadUncertainAttempt {
-                    try Task.checkCancellation()
                     try checkPreparedHistory(for: operation.selection)
                     hasUnsubmittedHistory = false
                     needsFreshHistory = false
                 }
                 do {
-                    accepted = try await operation.client.createRun(input: leg.input, sessionID: operation.sessionID,
-                                                                    idempotencyKey: leg.key, instructions: leg.instructions,
-                                                                    options: operation.options, image: leg.image, isolation: self)
+                    if !hadUncertainAttempt { trace?.mark(.hermesPostStarted, tool: traceTool) }
+                    accepted = try await createRun(leg, for: operation, keepingReceipt: keepsReceipt)
+                    trace?.mark(.hermesRunAccepted, tool: traceTool)
                     break
+                } catch let decided as ConversationServiceError {
+                    // Decided before the request left (the turn ended or was refused): nothing is uncertain.
+                    throw decided
                 } catch {
                     if Self.isDefiniteRefusal(error) {
-                        if error as? HermesClientError == .unauthorized { noteRefusal(of: connection) }
+                        if error as? HermesClientError == .unauthorized { noteRefusal(of: operation) }
                         throw Self.present(error)
                     }
                     hadUncertainAttempt = true
                     guard !operation.isCancelled else { throw ConversationServiceError.cancelled }
+                    try Task.checkCancellation()
                     try await clock.sleep(for: timing.submitRetryDelay)
                 }
             }
@@ -226,35 +312,99 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         await finishSubmission(for: operation, accepted: accepted.runID, uncertain: false)
         // Publish the id after the durable save so a late acceptance can still be stopped.
         operation.accept(accepted.runID)
-        guard !operation.isCancelled else {
+        guard !operation.isCancelled, !Task.isCancelled else {
+            // An ended turn or a dismissed photo answer stops the run its receipt names.
             scheduleStop(for: operation)
             throw ConversationServiceError.cancelled
         }
-        return try await finalOutput(of: accepted.runID, for: operation, startingAt: start)
+        return try await finalOutput(of: accepted.runID, for: operation, startingAt: start, drafts: drafts, controls: controls)
+    }
+
+    /// keepingReceipt は、要求を呼び出し元とは別の Task で送る（送り出した後は、呼び出し元の取り消しで要求を切らない）。
+    /// 送り出す前に呼び出し元が取り消されたら、何も送らない（gate で、送り出すか取り消すかを 1 回だけ決める）。
+    /// gate を開けてから transport に渡すまで、この actor の上で止まらずに進む。
+    private func createRun(_ leg: HermesTurnLeg, for operation: HermesReplyOperation,
+                           keepingReceipt: Bool) async throws -> HermesRunHandle {
+        guard keepingReceipt else { return try await send(leg, for: operation) }
+        let gate = HermesSendGate()
+        let request = Task {
+            guard gate.commit() else { throw ConversationServiceError.cancelled }
+            return try await self.send(leg, for: operation)
+        }
+        return try await withTaskCancellationHandler {
+            try await request.value
+        } onCancel: {
+            gate.close()
+        }
+    }
+
+    private func send(_ leg: HermesTurnLeg, for operation: HermesReplyOperation) async throws -> HermesRunHandle {
+        guard isCurrent(operation.selection), !operation.isCancelled else { throw ConversationServiceError.cancelled }
+        try operation.checkRefusal()
+        try ensureNotRefused(operation.connection)
+        return try await operation.client.createRun(input: leg.input, sessionID: operation.sessionID, idempotencyKey: leg.key,
+                                                    instructions: leg.instructions, options: operation.options,
+                                                    image: leg.image, isolation: self)
     }
 
     /// run の終端まで poll し、完了した出力を返す。終端を見たら、その run は stop の対象と記録から外す。
-    private func finalOutput(of runID: String, for operation: HermesReplyOperation, startingAt start: Date) async throws -> String {
+    /// 並べて run の event stream を読み、終わりか承認の待ちを知ったら、poll の間隔を待たずに状態を読み直す。
+    /// 確定した返事は GET の output だけ。stream の文字の差分は、確定前の本文として drafts に渡すだけ（返事にはしない）。
+    /// stream の 401 は、照会の 401 と同じくこの接続の拒否として記録する。stream が使えなければ、今までの poll だけで進む。
+    /// 抜けるときは stream を閉じ終えてから返す。
+    private func finalOutput(of runID: String, for operation: HermesReplyOperation, startingAt start: Date,
+                             drafts: HermesProvisionalSpeech, controls: Bool) async throws -> String {
+        let wake = HermesPollWake()
+        let leg = drafts.beginLeg(controls: controls)
+        let trace = ReplyTraceContext.current
+        let watcher = Task {
+            guard !Task.isCancelled, !operation.isCancelled, refusalRevision(for: operation.connection) == nil else { return }
+            let signal = await operation.client.awaitRunSignal(id: runID, onProgress: { progress in
+                guard !operation.isCancelled else { return }
+                drafts.receive(progress, leg: leg)
+            }, onFirstLine: {
+                trace?.mark(.hermesFirstEventLine, tool: controls ? nil : .look)
+            }, isolation: self)
+            if signal == .refused { noteRefusal(of: operation) }
+            if signal != .unavailable { wake.fire() }
+        }
+        let watching = operation.addEventWatcher(watcher)
+        let outcome: Result<String, Error>
+        do { outcome = .success(try await pollUntilTerminal(runID, for: operation, startingAt: start, wake: wake)) }
+        catch { outcome = .failure(error) }
+        watcher.cancel()
+        await watcher.value
+        operation.removeEventWatcher(watching)
+        try operation.checkRefusal()
+        try ensureNotRefused(operation.connection)
+        return try outcome.get()
+    }
+
+    private func pollUntilTerminal(_ runID: String, for operation: HermesReplyOperation, startingAt start: Date,
+                                   wake: HermesPollWake) async throws -> String {
         let connection = operation.connection
         while await withinDeadline(start) {
             // 待ちの間に取り消されたら、次の照会を出さない。
             guard !operation.isCancelled else { throw ConversationServiceError.cancelled }
+            // The early photo leg is stopped on its own (its directive was dropped) while the turn continues.
+            try Task.checkCancellation()
+            try operation.checkRefusal()
             try ensureNotRefused(connection)
             let result: HermesRunState
             do {
                 result = try await operation.client.run(id: runID)
             } catch HermesClientError.runNotFound {
-                operation.markTerminal()
+                operation.markTerminal(runID)
                 await settle(runID, for: operation)
                 throw ConversationServiceError.modelGenerationFailed
             } catch {
-                if error as? HermesClientError == .unauthorized { try throwRefusal(of: connection) }
+                if error as? HermesClientError == .unauthorized { try throwRefusal(of: operation) }
                 guard !operation.isCancelled else { throw ConversationServiceError.cancelled }
-                try await clock.sleep(for: timing.pollInterval)
+                try await wake.pause(for: timing.pollInterval, clock: clock)
                 continue
             }
             if result.status.isTerminal {
-                operation.markTerminal()
+                operation.markTerminal(runID)
                 await settle(runID, for: operation)
                 guard !operation.isCancelled else { throw ConversationServiceError.cancelled }
                 guard result.status == .completed,
@@ -269,7 +419,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                 await stop(operation)
                 throw ConversationServiceError.modelGenerationFailed
             }
-            try await clock.sleep(for: timing.pollInterval)
+            try await wake.pause(for: timing.pollInterval, clock: clock)
         }
         throw ConversationServiceError.replyTimedOut
     }
@@ -298,15 +448,23 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                              image: oversized ? nil : feedback.jpeg, key: key, instructions: HermesConversationInstructions.continuation)
     }
 
+    /// 撮影の結果を同じ session の続きの run で送り、その返事を待つ。続きの key と画像は 1 ターンに 1 回だけ作る。
+    private func answerPhoto(_ feedback: HermesDeviceFeedback, for operation: HermesReplyOperation, startingAt start: Date,
+                             drafts: HermesProvisionalSpeech, speculative: Bool = false) async throws -> String {
+        try Task.checkCancellation()
+        let leg = followUp(with: feedback)
+        if speculative { operation.speculativePhotoID = leg.key }
+        return try await submitAndAwait(leg, for: operation, startingAt: start, drafts: drafts, keepsReceipt: speculative)
+    }
+
     /// Hermes の API server は body を 10 MB までしか受けない。base64 で 4/3 倍になる分と本文の余裕を残す。
     private static let maximumImageBytes = 6_000_000
 
-    private func expire(_ operation: HermesReplyOperation,
-                        into continuation: AsyncThrowingStream<String, Error>.Continuation) {
+    private func expire(_ operation: HermesReplyOperation, into sink: HermesReplySink) {
         guard active === operation else { return }
         let error: ConversationServiceError = operation.isCancelled ? .cancelled : .replyTimedOut
         operation.cancel()
-        continuation.finish(throwing: error)
+        sink.finish(error)
         generation?.cancel()
         releaseActiveTurn()
         scheduleStop(for: operation)
@@ -342,30 +500,29 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         await clock.now().timeIntervalSince(start) < turnLimit
     }
 
+    /// 終端を見ていない run（写真の続きが前の run と重なっていれば両方）に、1 回ずつ stop を送る。
     private func scheduleStop(for operation: HermesReplyOperation) {
-        guard let id = claimStop(for: operation) else { return }
-        // A single request with its own budget survives cancellation of the reply worker.
-        let request = Task { await self.sendStop(id, for: operation) }
-        let budget = operation.client.maximumRequestDuration
-        Task {
-            let timer = Task {
-                do { try await Task.sleep(for: .seconds(budget)) } catch { return }
-                request.cancel()
+        for id in claimStops(for: operation) {
+            // A single request with its own budget survives cancellation of the reply worker.
+            let request = Task { await self.sendStop(id, for: operation) }
+            let budget = operation.client.maximumRequestDuration
+            Task {
+                let timer = Task {
+                    do { try await Task.sleep(for: .seconds(budget)) } catch { return }
+                    request.cancel()
+                }
+                await request.value
+                timer.cancel()
             }
-            await request.value
-            timer.cancel()
         }
     }
 
     private func stop(_ operation: HermesReplyOperation) async {
-        guard let id = claimStop(for: operation) else { return }
-        await sendStop(id, for: operation)
+        for id in claimStops(for: operation) { await sendStop(id, for: operation) }
     }
 
-    private func claimStop(for operation: HermesReplyOperation) -> String? {
-        guard let id = operation.claimStop(),
-              stoppingRuns[operation.selection.originEpoch, default: []].insert(id).inserted else { return nil }
-        return id
+    private func claimStops(for operation: HermesReplyOperation) -> [String] {
+        operation.claimStops().filter { stoppingRuns[operation.selection.originEpoch, default: []].insert($0).inserted }
     }
 
     private func sendStop(_ id: String, for operation: HermesReplyOperation) async {
@@ -376,10 +533,11 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         }
         guard originEpoch != lifetime || record?.unsettledRunIDs.contains(id) == true else { return }
         do {
+            try operation.checkRefusal()
             try ensureNotRefused(operation.connection)
             if try await operation.client.stop(id: id)?.isTerminal == true { await settle(id, for: operation) }
         } catch HermesClientError.runNotFound { await settle(id, for: operation) }
-        catch HermesClientError.unauthorized { noteRefusal(of: operation.connection) }
+        catch HermesClientError.unauthorized { noteRefusal(of: operation) }
         catch { /* Unknown remains in the record; neither ACK nor a disconnect proves termination. */ }
     }
 
@@ -469,7 +627,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             if terminal { await settle(id, for: operation) }
             outcome = .success(terminal)
         case .failure(let error) where error as? HermesClientError == .unauthorized:
-            noteRefusal(of: operation.connection)
+            noteRefusal(of: operation)
             outcome = .failure(ConversationServiceError.modelUnavailable(.hermesUnauthorized))
         case .failure(let error as ConversationServiceError):
             outcome = .failure(error)
@@ -498,8 +656,14 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         }
     }
 
-    private func throwRefusal(of refused: HermesConnection) throws -> Never {
-        noteRefusal(of: refused)
+    /// ターンの要求が受けた 401。ターンも覚える（手動の確かめ直しが接続の拒否を消しても、このターンはもう何も送らない）。
+    private func noteRefusal(of operation: HermesReplyOperation) {
+        operation.markRefused()
+        noteRefusal(of: operation.connection)
+    }
+
+    private func throwRefusal(of operation: HermesReplyOperation) throws -> Never {
+        noteRefusal(of: operation)
         throw ConversationServiceError.modelUnavailable(.hermesUnauthorized)
     }
 
@@ -598,7 +762,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
               selected.record.hasTurns || selected.record.hasUncertainSubmission else { return [] }
         guard let result = try await readHistory(current, selected, fromTranscript: true),
               isCurrent(selected, tipRevision: result.tipRevision) else { return [] }
-        return Self.decodeHistory(result.history)
+        return Self.decodeHistory(result.history, unadoptedPhotoIDs: Set(record?.unadoptedPhotoIDs ?? []))
     }
 
     /// 前の会話を Hermes から読む（返事の準備と履歴画面で共通の規則）。世代が進んでいたら nil（結果を捨てる）。
@@ -612,8 +776,9 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         guard isCurrent(selected, tipRevision: selected.tipRevision) else { return nil }
         do {
             try ensureNotRefused(current)
+            // 起動時は現行の session ID と会話の有無だけが必要。表示用の行は履歴画面で読む。
             let history = try await client(current).history(
-                sessionID: snapshot.sessionID, limit: fromTranscript ? Self.transcriptRows + Self.transcriptContextRows : 100)
+                sessionID: snapshot.sessionID, limit: fromTranscript ? Self.transcriptRows + Self.transcriptContextRows : 1)
             guard isCurrent(selected, tipRevision: selected.tipRevision), var updated = record else { return nil }
             try Task.checkCancellation()
             if fromTranscript, updated.sessionID != history.sessionID,
@@ -793,9 +958,10 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
 
     /// Hermes の履歴を表示の行にする。利用者の発言と猫の最終の返事だけを、届いた文字のまま並べる。
     /// 制御の行は話していないので出さない（首・表情の返事は言葉の部分だけ、look の返事と見た結果の行は出さない）。
-    private static func decodeHistory(_ history: HermesSessionHistory) -> [HermesTranscriptEntry] {
+    private static func decodeHistory(_ history: HermesSessionHistory, unadoptedPhotoIDs: Set<UUID>) -> [HermesTranscriptEntry] {
         // 読んだ範囲の先頭では、直前の行が分からない（撮影の頼みが前のページにあることもある）。
-        enum PhotoExchange { case unknown, ordinary, awaitingResult, awaitingAnswer }
+        enum PhotoExchange { case unknown, ordinary, awaitingResult, awaitingAnswer, discardedAnswer }
+        var unconsumed = unadoptedPhotoIDs
         var photo: PhotoExchange = .unknown
         let firstShown = max(0, history.messages.count - transcriptRows)
         var entries: [HermesTranscriptEntry] = []
@@ -805,7 +971,11 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             let entry: HermesTranscriptEntry?
             switch message.role {
             case "user":
-                if (photo == .unknown || photo == .awaitingResult), HermesDeviceResult.isResult(text) {
+                let key = HermesDeviceResult.id(in: text)
+                if let key, unconsumed.remove(key) != nil {
+                    photo = .discardedAnswer
+                    entry = nil
+                } else if (photo == .unknown || photo == .awaitingResult), key != nil {
                     photo = .awaitingAnswer
                     entry = nil
                 } else {
@@ -815,6 +985,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             case "assistant":
                 let previous = photo
                 photo = .ordinary
+                if previous == .discardedAnswer { continue }
                 do {
                     if let control = try HermesDeviceActions.parse(text) {
                         if previous == .awaitingAnswer {
@@ -841,6 +1012,294 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
     }
 }
 
+/// poll の待ちを、run の終わりの知らせで一度だけ早める。知らせが待ちより先（照会の途中）に来ても、次の待ちですぐ返る。
+/// 待ちは時計の sleep と知らせの早い方。取消は sleep に伝え、その結果に従う（時計の取消の扱いは今までと同じ）。
+private final class HermesPollWake: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = false
+    private var current: HermesFirstResult?
+
+    func fire() {
+        let waiting = lock.withLock { () -> HermesFirstResult? in
+            defer { current = nil }
+            if current == nil { pending = true }
+            return current
+        }
+        if let waiting, !waiting.finish(.success(())) { lock.withLock { pending = true } }
+    }
+
+    func pause(for duration: Duration, clock: any HermesClock) async throws {
+        let first = HermesFirstResult()
+        let woken = lock.withLock { () -> Bool in
+            if pending {
+                pending = false
+                return true
+            }
+            current = first
+            return false
+        }
+        if woken { return }
+        let sleeper = Task {
+            do {
+                try await clock.sleep(for: duration)
+                first.finish(.success(()))
+            } catch {
+                first.finish(.failure(error))
+            }
+        }
+        defer {
+            sleeper.cancel()
+            lock.withLock { if current === first { current = nil } }
+        }
+        try await withTaskCancellationHandler {
+            try await first.value()
+        } onCancel: {
+            sleeper.cancel()
+        }
+    }
+}
+
+/// 最初に届いた結果だけを渡す。待つ側より先に届いた結果も取っておく。
+private final class HermesFirstResult: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<Void, Error>?
+    private var waiter: CheckedContinuation<Void, Error>?
+
+    /// 最初の結果なら true。
+    @discardableResult
+    func finish(_ outcome: Result<Void, Error>) -> Bool {
+        let (accepted, waiting) = lock.withLock { () -> (Bool, CheckedContinuation<Void, Error>?) in
+            guard result == nil else { return (false, nil) }
+            result = outcome
+            defer { waiter = nil }
+            return (true, waiter)
+        }
+        waiting?.resume(with: outcome)
+        return accepted
+    }
+
+    func value() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            let ready = lock.withLock { () -> Result<Void, Error>? in
+                if result == nil { waiter = continuation }
+                return result
+            }
+            if let ready { continuation.resume(with: ready) }
+        }
+    }
+}
+
+/// 受け付けたターン（`beginTurn`）。active に置いた operation と、ターンの起点。
+private struct HermesTurnStart {
+    let prompt: String
+    let start: Date
+    let operation: HermesReplyOperation
+}
+
+/// 1 ターンの返事の出口。provisional は確定前の本文（区切りの番号と累積。nil なら出さない）、confirmed は確定した返事。
+private struct HermesReplySink: Sendable {
+    let provisional: (@Sendable (Int, String) -> Void)?
+    let confirmed: @Sendable (String) -> Void
+    let finish: @Sendable (Error?) -> Void
+}
+
+/// 確定前の返事の文字（run の event stream の差分）を、話してよい本文にして出す。制御の行・JSON・その途中は出さない。
+/// run（leg）ごと、途中の解説や tool の後ごとに区切りを数え直し、区切りの番号と累積の本文を渡す。
+/// 言葉を出すのは一番新しい leg だけ。前の leg（写真の続きと重なった最初の run）は、制御の指示を渡すだけで言葉は出さない。
+/// event が欠けた leg と上限を超えた leg は、それ以降の差分を使わない（欠けた後ろを返事の先頭や JSON と取り違えない）。
+/// 制御を頼める leg（最初の run）の検証済みの指示は、区切りごとに 1 回 onControl に渡す（同じ部品を二度動かさないのは受け手）。
+/// 制御の返事の言葉は、動作のある接続のときだけ出す（look の返事の言葉は出さない）。確定した返事が決まったら close で止める。
+private final class HermesProvisionalSpeech: @unchecked Sendable {
+    /// 確定前の本文の上限。超えた分は出さない（確定した返事は別に 2,000 文字までの最後の文末で切る）。
+    private static let limit = 2_000
+    private struct Leg {
+        let controls: Bool
+        var text = ""
+        var offered = false
+        var lost = false
+        var receivedDelta = false
+    }
+    private let trace = ReplyTraceContext.current
+    private let emit: (@Sendable (Int, String) -> Void)?
+    private let speaksControl: Bool
+    private let lock = NSLock()
+    private var control: (@Sendable (HermesDeviceActions) -> Void)?
+    private var legs: [Leg] = []
+    private var closed = false
+    private var segment = 0
+    private var emitted: String?
+
+    init(emit: (@Sendable (Int, String) -> Void)?, speaksControl: Bool) {
+        self.emit = emit
+        self.speaksControl = speaksControl
+    }
+
+    func onControl(_ handler: @escaping @Sendable (HermesDeviceActions) -> Void) {
+        lock.withLock { control = handler }
+    }
+
+    /// 新しい leg の番号（1 から）。これからはこの leg の言葉だけを出す。
+    func beginLeg(controls: Bool) -> Int {
+        lock.withLock {
+            legs.append(Leg(controls: controls))
+            startSegment()
+            return legs.count
+        }
+    }
+
+    /// 確定した返事が決まった後の差分は、言葉にも指示にもしない。
+    func close() { lock.withLock { closed = true } }
+
+    func receive(_ progress: HermesRunProgress, leg: Int) {
+        let (draft, directive): ((Int, String)?, (@Sendable (HermesDeviceActions) -> Void, HermesDeviceActions)?) = lock.withLock {
+            let index = leg - 1
+            guard !closed, legs.indices.contains(index), !legs[index].lost else { return (nil, nil) }
+            let heard = leg == legs.count
+            switch progress {
+            case .segmentEnded:
+                legs[index].text = ""
+                legs[index].offered = false
+                if heard { startSegment() }
+                return (nil, nil)
+            case .discontinuous:
+                legs[index].lost = true
+                return (nil, nil)
+            case .text(let delta):
+                if !legs[index].receivedDelta, !delta.isEmpty {
+                    legs[index].receivedDelta = true
+                    trace?.mark(.hermesFirstDelta, tool: legs[index].controls ? nil : .look)
+                }
+                // Past the limit the text has a hole, so later pieces are never joined across it.
+                guard legs[index].text.count + delta.count <= Self.limit else {
+                    legs[index].lost = true
+                    return (nil, nil)
+                }
+                legs[index].text += delta
+                let controls = legs[index].controls
+                var directive: (@Sendable (HermesDeviceActions) -> Void, HermesDeviceActions)?
+                let speech: String
+                switch HermesDeviceActions.streamed(legs[index].text) {
+                case .ordinary(let ordinary):
+                    speech = ordinary
+                case .control(let actions, let said):
+                    if controls, !legs[index].offered, let control {
+                        legs[index].offered = true
+                        directive = (control, actions)
+                    }
+                    // A control in a leg that cannot ask for one (the photo answer) is rejected by the final parse too.
+                    guard controls, speaksControl, actions.look != true else { return (nil, directive) }
+                    speech = said
+                case .undecided, .invalid:
+                    return (nil, nil)
+                }
+                guard heard, emit != nil, speech != emitted, speech.contains(where: ReplySentenceBuffer.isContent) else {
+                    return (nil, directive)
+                }
+                emitted = speech
+                return ((segment, speech), directive)
+            }
+        }
+        if let directive { directive.0(directive.1) }
+        if let draft { emit?(draft.0, draft.1) }
+    }
+
+    private func startSegment() {
+        segment += 1
+        emitted = nil
+    }
+}
+
+/// 1 ターンで早く始めた端末の動作。流れてきた検証済みの指示ごとに、まだ動かしていない部品（look・首・表情）だけを動かす。
+/// 首・表情は指示された順に予約する。撮影は同じ指示の予約を終えたら開始し、後続の首・表情は撮影と並行できる。
+/// 撮影はターンごとに 1 回。送信済みの写真が不要になった場合は、受付が戻った時点でその run を止める。
+private final class HermesEarlyDevice: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closed = false
+    /// 動かし始めた部品（部品ごとに、最後に頼んだもの）。
+    private var dispatched: HermesDeviceActions?
+    /// 首・表情だけの動作（頼んだ順）。
+    private var body: [Task<HermesDeviceFeedback, Error>] = []
+    private var camera: Task<HermesDeviceFeedback, Error>?
+    private var photo: Task<String, Error>?
+
+    func offer(_ actions: HermesDeviceActions,
+               device: @escaping @Sendable (HermesDeviceActions) async throws -> HermesDeviceFeedback,
+               photo answer: @escaping @Sendable (HermesDeviceFeedback) async throws -> String) {
+        lock.withLock {
+            let rest = actions.subtracting(dispatched)
+            guard !closed, !rest.isEmpty else { return }
+            dispatched = HermesDeviceActions(look: rest.look ?? dispatched?.look, moveHead: rest.moveHead ?? dispatched?.moveHead,
+                                             express: rest.express ?? dispatched?.express)
+            let motion = HermesDeviceActions(look: nil, moveHead: rest.moveHead, express: rest.express)
+            if !motion.isEmpty {
+                let previous = body.last
+                body.append(Task {
+                    _ = await previous?.result
+                    return try await device(motion)
+                })
+            }
+            if rest.look == true {
+                let sameDirective = motion.isEmpty ? nil : body.last
+                let capture = Task {
+                    _ = try await sameDirective?.value
+                    return try await device(HermesDeviceActions(look: true, moveHead: nil, express: nil))
+                }
+                camera = capture
+                photo = Task { try await answer(try await capture.value) }
+            }
+        }
+    }
+
+    /// もう指示を受けず、動かし始めた部品を返す（無ければ nil）。待つのは首・表情だけ（撮影は photo の返事が待つ）。
+    /// 確定した指示が撮影を求めなければ、撮影と続きの run を取り消す。
+    func finish(keeping final: HermesDeviceActions) async throws -> HermesDeviceActions? {
+        let (done, last, camera, photo) = lock.withLock {
+            closed = true
+            return (dispatched, body.last, self.camera, self.photo)
+        }
+        if final.look != true {
+            photo?.cancel()
+            camera?.cancel()
+        }
+        _ = try await last?.value
+        return done
+    }
+
+    /// 早く撮影して送った続きの run の返事（無ければ nil）。
+    func answer() async throws -> String? {
+        guard let photo = lock.withLock({ self.photo }) else { return nil }
+        return try await photo.value
+    }
+
+    /// ターンを抜けるとき。動作は取り消して待つ。撮影の続きは取り消すだけ（送信中の POST の受領は捨てない）。
+    func cancel() async {
+        let (moves, photo) = lock.withLock {
+            closed = true
+            return (body + (camera.map { [$0] } ?? []), self.photo)
+        }
+        photo?.cancel()
+        for move in moves { move.cancel() }
+        for move in moves { _ = await move.result }
+    }
+}
+
+/// 別の Task で送る要求について、送り出すのと取り消されるののどちらが先かを 1 回だけ決める。
+private final class HermesSendGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sent: Bool?
+
+    /// 送り出してよければ true（もう取り消されない）。
+    func commit() -> Bool {
+        lock.withLock {
+            if sent == nil { sent = true }
+            return sent == true
+        }
+    }
+
+    /// まだ送り出していなければ、もう送らない。
+    func close() { lock.withLock { if sent == nil { sent = false } } }
+}
+
 /// 1 ターンの中の 1 回の run（発話か、端末の結果を渡す続き）。届いたか分からない送信は同じ key と同じ body で送り直す。
 private struct HermesTurnLeg {
     let input: String
@@ -856,7 +1315,8 @@ private struct HermesRecordSelection: Sendable {
     let tipRevision: UInt64
 }
 
-/// onTermination can run off the service actor. Its cancellation, run id and one-time stop claim are lock protected.
+/// onTermination can run off the service actor. Its cancellation, live runs (each stop claimed once), watchers and refusal
+/// are lock protected.
 /// Adoption has one atomic decision before touching the stream (no stream callback runs under the lock).
 private final class HermesReplyOperation: @unchecked Sendable {
     let client: HermesRunClient
@@ -866,9 +1326,14 @@ private final class HermesReplyOperation: @unchecked Sendable {
     let options: HermesRunOptions?
     private let lock = NSLock()
     private var cancelled = false
-    private var runID: String?
-    private var deviceTask: Task<HermesDeviceFeedback, Error>?
-    private var stopClaimed = false
+    /// 受け付けて、まだ終端も stop も見ていない run。写真の続きは前の run と重なることがある。
+    private var liveRuns: [String] = []
+    /// Accessed only on the conversation-service actor. A photo's idempotency key also identifies its history row.
+    var speculativePhotoID: UUID?
+    private var eventWatchers: [UUID: Task<Void, Never>] = [:]
+    private var refused = false
+    /// 首・表情と撮影は並んで動くことがある。
+    private var deviceTasks: [UUID: Task<HermesDeviceFeedback, Error>] = [:]
     init(client: HermesRunClient, connection: HermesConnection, selection: HermesRecordSelection,
          options: HermesRunOptions? = nil) {
         self.client = client
@@ -879,25 +1344,46 @@ private final class HermesReplyOperation: @unchecked Sendable {
     var sessionID: String { selection.record.sessionID }
     var isCancelled: Bool { lock.withLock { cancelled } }
     func cancel() {
-        let task = lock.withLock {
+        let (devices, watchers) = lock.withLock {
             cancelled = true
-            return deviceTask
+            return (Array(deviceTasks.values), Array(eventWatchers.values))
         }
-        task?.cancel()
+        for device in devices { device.cancel() }
+        for watcher in watchers { watcher.cancel() }
+    }
+
+    /// run ごとの event stream の watcher。取り消し済みなら、登録したときに止める。
+    func addEventWatcher(_ watcher: Task<Void, Never>) -> UUID {
+        let token = UUID()
+        let alreadyCancelled = lock.withLock {
+            eventWatchers[token] = watcher
+            return cancelled
+        }
+        if alreadyCancelled { watcher.cancel() }
+        return token
+    }
+
+    func removeEventWatcher(_ token: UUID) { lock.withLock { eventWatchers[token] = nil } }
+
+    // 手動の接続確認で次の会話を再開しても、401 を受けたこのターンは終了し、もう要求を送らない（遅れて届く受領の stop も）。
+    func markRefused() { lock.withLock { refused = true } }
+    func checkRefusal() throws {
+        if lock.withLock({ refused }) { throw ConversationServiceError.modelUnavailable(.hermesUnauthorized) }
     }
 
     /// 中断をカメラにも届ける。HTTP の送信中は、遅れて返る run ID を受け取って停止できるようにしておく。
     func performDevice(_ action: @escaping @Sendable () async throws -> HermesDeviceFeedback) async throws -> HermesDeviceFeedback {
+        let token = UUID()
         let task = try lock.withLock {
             guard !cancelled else { throw CancellationError() }
             let task = Task {
                 try Task.checkCancellation()
                 return try await action()
             }
-            deviceTask = task
+            deviceTasks[token] = task
             return task
         }
-        defer { lock.withLock { deviceTask = nil } }
+        defer { lock.withLock { deviceTasks[token] = nil } }
         return try await withTaskCancellationHandler {
             try await task.value
         } onCancel: {
@@ -905,14 +1391,14 @@ private final class HermesReplyOperation: @unchecked Sendable {
         }
     }
 
-    /// 同じターンの続きの run も受け付ける。前の run は終端済みなので、stop の権利は新しい run に移す。
-    func accept(_ id: String) { lock.withLock { runID = id; stopClaimed = false } }
-    func markTerminal() { lock.withLock { stopClaimed = true } }
-    func claimStop() -> String? {
+    /// 同じターンの続きの run も受け付ける。前の run がまだ終わっていなくても、どちらも stop の対象に残す。
+    func accept(_ id: String) { lock.withLock { if !liveRuns.contains(id) { liveRuns.append(id) } } }
+    func markTerminal(_ id: String) { lock.withLock { liveRuns.removeAll { $0 == id } } }
+    /// まだ終端も stop も見ていない run を全部（それぞれ 1 回だけ）。
+    func claimStops() -> [String] {
         lock.withLock {
-            guard !stopClaimed, let runID else { return nil }
-            stopClaimed = true
-            return runID
+            defer { liveRuns.removeAll() }
+            return liveRuns
         }
     }
     func claimAdoption() -> Bool { lock.withLock { !cancelled } }

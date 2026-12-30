@@ -52,6 +52,33 @@ struct HermesHTTPResponse: Equatable, Sendable {
 /// HTTP 1 往復。本番は標準 OS trust の URLSession、DEBUG の診断は pinned URLSession、試験は記録用 fake。
 protocol HermesTransport: Sendable {
     func send(_ request: HermesHTTPRequest) async throws -> HermesHTTPResponse
+    /// 行の stream（SSE）を読み、`stop` が true を返した行で読むのをやめて閉じる。
+    /// - nil: この transport か応答が stream として使えない（200 以外・別の Content-Type・上限超え）。
+    /// - true: `stop` で読み終えた。false: stream が先に終わった。
+    /// - 401 は `HermesClientError.unauthorized` を throw する（ほかの要求の 401 と同じく、接続の拒否として扱うため）。
+    func readLines(_ request: HermesHTTPRequest, until stop: @Sendable (String) -> Bool) async throws -> Bool?
+}
+
+extension HermesTransport {
+    /// 既定は未対応。呼び出し側は今までの poll だけで進む（`send` は呼ばない）。
+    func readLines(_ request: HermesHTTPRequest, until stop: @Sendable (String) -> Bool) async throws -> Bool? { nil }
+}
+
+/// run の event stream で知ったこと（`HermesRunClient.awaitRunSignal`）。
+enum HermesRunSignal: Equatable, Sendable {
+    case settled
+    case refused
+    case unavailable
+}
+
+/// run の event stream で届いた、確定前の返事の文字（`HermesRunClient.awaitRunSignal` の onProgress）。
+enum HermesRunProgress: Equatable, Sendable {
+    /// 返事の文字の差分（message.delta）。途中の解説の文字も含む（確定した返事は GET の output だけ）。
+    case text(String)
+    /// 途中の解説や tool の呼び出しで区切りが変わった（message.interim、tool.started）。続く差分は新しい区切り。
+    case segmentEnded
+    /// 前の event が欠けた（replay.truncated か seq の飛び）。この run の差分はもう使わない（確定した返事で決める）。
+    case discontinuous
 }
 
 /// poll の間隔と期限のための時計。試験では仮想時刻に差し替える。

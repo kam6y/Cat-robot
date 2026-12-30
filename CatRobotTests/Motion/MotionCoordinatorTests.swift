@@ -5,6 +5,28 @@ import XCTest
 final class MotionCoordinatorTests: XCTestCase {
     private let nod = RobotMotionRequest(gesture: .nod, intensity: .large, repeats: 3)
 
+    func testHermesStartsTheRequestedNeckMotionAndExpressionBeforeSpeech() async throws {
+        let h = MotionHarness(), turn = MotionTurnID()
+        let face = FaceExpressionCoordinator(clock: h.clock)
+        face.setVisible(true)
+        face.setConversationPhase(.thinking)
+        h.motion.beginTurn(turn)
+        face.beginTurn(turn)
+        let provider = RobotConversationToolProvider(motion: h.motion, expressions: face)
+        let actions = HermesDeviceActions(look: nil, moveHead: .init(gesture: "nod", intensity: "small", repeats: 1),
+                                          express: .init(expression: "happy", holdSeconds: 2))
+        _ = try await MotionTurnContext.$current.withValue(turn) { try await provider.perform(actions) }
+        await h.drain()
+        XCTAssertEqual(h.gestureCommands.count, 1)
+        XCTAssertEqual(face.heldExpression, .happy)
+        XCTAssertFalse(h.trace.events.contains { $0.point == .speechStarted })
+        XCTAssertNil(h.trace.events.first { $0.point == .sent }?.speechToSend)
+        h.motion.speechStarted(turn)
+        face.speechStarted(turn)
+        await h.drain()
+        XCTAssertEqual(h.gestureCommands.count, 1, "starting speech does not replay a gesture")
+    }
+
     func testFaceDrivenIdleWaitsForCueAndKeepsExistingCapsAndSpeed() async {
         let h = MotionHarness()
         h.motion.setConversationPhase(.listening)

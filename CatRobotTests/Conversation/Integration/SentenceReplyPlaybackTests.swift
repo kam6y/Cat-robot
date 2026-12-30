@@ -3,6 +3,53 @@ import XCTest
 
 @MainActor
 final class SentenceReplyPlaybackTests: XCTestCase {
+    func testHermesPlaysCompleteStreamedSentencesWhileTheFinalAnswerIsPending() async throws {
+        try await checkHermesFirstSentence(final: "こんにちは。会えてよかった。", expected: ["こんにちは。", "会えてよかった。"])
+    }
+
+    func testHermesReadsTheCorrectedFinalAnswerAfterEarlySpeech() async throws {
+        try await checkHermesFirstSentence(final: "こんばんは。", expected: ["こんにちは。", "会えてよかった。", "こんばんは。"])
+    }
+
+    private func checkHermesFirstSentence(final: String, expected: [String]) async throws {
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1")],
+            polls: ["run-1": [.gated("final", hermesRun("run-1", "completed", output: final))]],
+            events: ["run-1": .lines([
+                #"data: {"event":"message.delta","run_id":"another","delta":"別の返事。"}"#,
+                #"data: {"event":"message.interim","run_id":"run-1","text":"処理中。"}"#,
+                #"data: {"event":"message.delta","run_id":"run-1","delta":"こんに"}"#,
+                #"data: {"event":"message.delta","run_id":"run-1","delta":"ちは。"}"#,
+                #"data: {"event":"message.delta","run_id":"run-1","delta":"会えてよかった。"}"#
+            ], holdOpen: true)])
+        let connection = HermesConnection(endpoint: URL(string: "https://hermes.test")!, credential: .init(apiKey: "test"))
+        let service = HermesConversationService(connection: { connection }, transport: server,
+                                                records: InMemoryHermesSessionRecordStore())
+        let player = TestPCMPlayer()
+        let inputs = SynthesisInputs()
+        let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 },
+            synthesize: { text, _ in
+                await inputs.record(text)
+                return SpeechPCM(samples: [0.25], sampleRate: 24_000)
+            })
+        let coordinator = ReplyPlaybackCoordinator(reply: service, speaker: speaker)
+        var captions = [String]()
+        let turn = Task {
+            try await coordinator.run(prompt: "挨拶して", trace: nil) { if case .caption(let text) = $0 { captions.append(text) } }
+        }
+        await server.waitUntilBlocked("final")
+        let playedEarly = await pollUntil { player.playCount == 2 }
+        XCTAssertTrue(playedEarly, "both sentences should be audible before Hermes completes")
+        let earlyInputs = await inputs.inputs
+        XCTAssertEqual(earlyInputs, ["こんにちは。", "会えてよかった。"])
+        XCTAssertFalse(captions.contains { $0.contains("処理中") || $0.contains("別の返事") })
+        await server.release("final")
+        let answer = try await turn.value
+        let allInputs = await inputs.inputs
+        XCTAssertEqual(answer, final)
+        XCTAssertEqual(captions.last, final)
+        XCTAssertEqual(allInputs, expected)
+    }
+
     func testFirstSentenceSynthesisStartsBeforeGenerationCompletesButPlaybackWaitsForConfirmation() async throws {
         let synthesisStarted = expectation(description: "Prepare the completed first sentence while generation remains open")
         let reply = ControlledReply()
@@ -408,6 +455,109 @@ final class SentenceReplyPlaybackTests: XCTestCase {
         XCTAssertEqual(updates.sentenceStarts, Array(sentences.indices))
         XCTAssertEqual(updates.sentenceFinishes, Array(sentences.indices))
     }
+    // MARK: - Hermes の確定前の文（流れてきた文を先に読み、確定した返事で足りない文だけ読む）
+
+    /// 実際の組み立て（MotionReplyGenerator で包んだ Hermes）でも、確定前の文が先に読まれる。
+    func testMotionWrappedHermesStillSpeaksStreamedSentencesEarly() async throws {
+        let heard = try await hearHermes([delta("こんに"), delta("ちは。"), delta("会えてよかった。")],
+                                         final: "こんにちは。会えてよかった。", wrapped: true) { $0.count == 2 }
+        XCTAssertEqual(heard.early, ["こんにちは。", "会えてよかった。"])
+        XCTAssertEqual(heard.all, ["こんにちは。", "会えてよかった。"])
+        XCTAssertEqual(heard.answer, "こんにちは。会えてよかった。")
+    }
+
+    /// 確定した返事とは先頭から比べ、一致しなくなった文から後ろだけを読む（読んだ文は取り消さない）。
+    func testOnlyTheMatchingPrefixOfTheFinalAnswerIsSkipped() async throws {
+        let heard = try await hearHermes([delta("朝だね。"), delta("雨だよ。")], final: "朝だね！晴れだよ。") { $0.count == 2 }
+        XCTAssertEqual(heard.all, ["朝だね。", "雨だよ。", "晴れだよ。"], "a terminator difference still matches")
+    }
+
+    /// 文の中の句読点の違いは、意味が変わりうるので別の文として読む。
+    func testAnInnerPunctuationCorrectionIsSpoken() async throws {
+        let heard = try await hearHermes([delta("1.5キロだよ。")], final: "15キロだよ。") { $0.count == 1 }
+        XCTAssertEqual(heard.all, ["1.5キロだよ。", "15キロだよ。"])
+    }
+
+    /// tool の後は新しい区切り。確定した返事は、最後の区切りで読んだ文とだけ比べる（同じ文を二度読まない）。
+    func testSpeechAfterAToolCallIsComparedWithTheFinalAnswerAlone() async throws {
+        let tool = #"data: {"event":"tool.started","run_id":"run-1","tool":"web_search","preview":""}"#
+        let heard = try await hearHermes([delta("調べるね。"), tool, delta("晴れだよ。")], final: "晴れだよ。") {
+            $0.contains("晴れだよ。")
+        }
+        XCTAssertEqual(heard.all.filter { $0 == "晴れだよ。" }.count, 1)
+        XCTAssertEqual(heard.all.last, "晴れだよ。")
+        XCTAssertEqual(heard.captions.last, "晴れだよ。")
+    }
+
+    /// 実際の wire は ensure_ascii の \uXXXX と空白つきの key。replay と live で重なった同じ seq は一度だけ使う。
+    func testEscapedWireDeltasAndRepeatedFramesAreHeardOnce() async throws {
+        let hello = #"data: {"event": "message.delta", "run_id": "run-1", "timestamp": 1.0, "delta": "こんにちは。", "seq": 0}"#
+        let bye = #"data: {"event": "message.delta", "run_id": "run-1", "timestamp": 2.0, "delta": "またね。", "seq": 1}"#
+        let heard = try await hearHermes([hello, hello, bye], final: "こんにちは。またね。") { $0.count == 2 }
+        XCTAssertEqual(heard.all, ["こんにちは。", "またね。"])
+    }
+
+    /// event が欠けた run（seq の飛び）の後ろは使わない。確定した返事で足りない文を読む。
+    func testDeltasAfterALostEventAreNeverSpoken() async throws {
+        let first = #"data: {"event":"message.delta","run_id":"run-1","delta":"こんにちは。","seq":0}"#
+        let afterGap = #"data: {"event":"message.delta","run_id":"run-1","delta":"壊れた続き。","seq":2}"#
+        let heard = try await hearHermes([first, afterGap], final: "こんにちは。またね。") { $0.count == 1 }
+        XCTAssertEqual(heard.all, ["こんにちは。", "またね。"])
+        XCTAssertFalse(heard.captions.contains { $0.contains("壊れた続き") })
+    }
+
+    /// 制御の行・JSON・marker の途中は、字幕にも声にも出さない（動作のない接続では確定した返事だけを読む）。
+    func testControlLinesNeverReachCaptionsOrSpeech() async throws {
+        let heard = try await hearHermes([delta("CAROT_"), delta("ACTIONS\n" + #"{"express":{"expression":"happy"}}"#), delta("\nうん。")],
+                                         final: "うん。") { _ in true }
+        XCTAssertEqual(heard.all, ["うん。"])
+        XCTAssertFalse(heard.captions.contains { $0.contains("CAROT") || $0.contains("{") || $0.contains("ACTIONS") })
+    }
+
+    private struct HermesHeard {
+        let early: [String]
+        let all: [String]
+        let captions: [String]
+        let answer: String
+    }
+
+    private func delta(_ text: String) -> String {
+        let data = try! JSONSerialization.data(withJSONObject: ["event": "message.delta", "run_id": "run-1", "delta": text])
+        return "data: " + String(decoding: data, as: UTF8.self)
+    }
+
+    /// 確定前の文が `early` を満たすまで待ってから確定させ、合成した文と字幕を返す。
+    private func hearHermes(_ lines: [String], final: String, wrapped: Bool = false,
+                            early: @escaping @Sendable ([String]) -> Bool) async throws -> HermesHeard {
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1")],
+            polls: ["run-1": [.gated("final", hermesRun("run-1", "completed", output: final))]],
+            events: ["run-1": .lines(lines, holdOpen: true)])
+        let connection = HermesConnection(endpoint: URL(string: "https://hermes.test")!, credential: .init(apiKey: "test"))
+        let service = HermesConversationService(connection: { connection }, transport: server,
+                                                records: InMemoryHermesSessionRecordStore())
+        let reply: any ReplyGenerating = wrapped ? MotionReplyGenerator(base: service, motion: NoopRobotMotionController()) : service
+        let player = TestPCMPlayer()
+        let inputs = SynthesisInputs()
+        let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 },
+            synthesize: { text, _ in
+                await inputs.record(text)
+                return SpeechPCM(samples: [0.25], sampleRate: 24_000)
+            })
+        let coordinator = ReplyPlaybackCoordinator(reply: reply, speaker: speaker)
+        var captions = [String]()
+        let turn = Task {
+            try await coordinator.run(prompt: "話して", trace: nil) { if case .caption(let text) = $0 { captions.append(text) } }
+        }
+        await server.waitUntilBlocked("final")
+        let ready = await pollUntil { early(await inputs.inputs) }
+        let heardEarly = await inputs.inputs
+        XCTAssertTrue(ready, "early speech: \(heardEarly)")
+        await server.release("final")
+        let answer = try await turn.value
+        let all = await inputs.inputs
+        return HermesHeard(early: heardEarly, all: all, captions: captions, answer: answer)
+    }
+
     func testOldTraceDecodesWithoutSentenceOrdinal() throws {
         let data = Data(#"{"id":"00000000-0000-0000-0000-000000000001","point":"speechStarted","at":1,"part":"first"}"#.utf8)
         let event = try JSONDecoder().decode(ReplyTraceEvent.self, from: data)

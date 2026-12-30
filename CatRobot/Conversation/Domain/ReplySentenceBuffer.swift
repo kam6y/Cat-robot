@@ -9,6 +9,7 @@ struct ReplySentenceBuffer {
     // Matching ASCII closing quotes are consumed by the stack before a split
     // becomes ready. Once ready, an ASCII quote opens the following sentence.
     private static let closers = Set(pairs.values).subtracting(["\""])
+    static let comparisonEdgeMarks = endings.union(pairs.values).union(["、", ",", "…"])
 
     mutating func receive(_ snapshot: String) throws -> String? {
         preparationCandidate = nil

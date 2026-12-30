@@ -3,6 +3,7 @@ import Foundation
 enum ReplyTracePoint: String, Codable, Sendable {
     case captureBoundary, captureClosed
     case request, firstCaption, firstSentence, generationFinished, streamFinished
+    case hermesPostStarted, hermesRunAccepted, hermesFirstEventLine, hermesFirstDelta
     case compactionStarted, compactionFinished, sessionStarted, sessionFinished
     case saveStarted, saveFinished, speechEnqueued, speechStarted, speechFinished, finished
     case firstCandidate, preparationStarted, preparationFinished, preparationUsed, preparationDiscarded

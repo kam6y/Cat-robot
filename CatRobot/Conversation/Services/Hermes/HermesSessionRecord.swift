@@ -30,6 +30,8 @@ struct HermesSessionRecord: Codable, Equatable, Sendable {
     var hasUncertainSubmission: Bool = false
     /// 受け付けられたが終端を確かめていない run。次のターンの前に stop して確かめ、確かめられるまで残す。
     var unsettledRunIDs: [String] = []
+    /// IDs of speculative photo submissions not adopted as the final answer. No image or message text is stored.
+    var unadoptedPhotoIDs: [UUID]?
 }
 
 protocol HermesSessionRecordStore: Sendable {

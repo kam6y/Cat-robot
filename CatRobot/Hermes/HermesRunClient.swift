@@ -1,6 +1,7 @@
 import Foundation
 
-/// Hermes run API の最小クライアント。HTTPS だけを話し、SSE は使わない（最終出力は poll で受け取る）。
+/// Hermes run API の最小クライアント。HTTPS だけを話す。最終出力は poll（GET /v1/runs/{id}）で受け取る。
+/// run の event stream（SSE）から途中の本文と完了通知を受け取る。確定した本文には run の GET を使う。
 /// 取消は stop を送って poll し、Hermes が報告した terminal をそのまま返す（cancelled を作らない）。
 actor HermesRunClient {
     /// API の base（profile の path prefix を含んでよい）。各 path はこの後ろにつなぐ。
@@ -52,6 +53,30 @@ actor HermesRunClient {
         return try await postRun(ModelInput(input: content, sessionID: sessionID, instructions: instructions, options: options),
                                  idempotencyKey: idempotencyKey, isolation: isolation)
     }
+
+    /// run が終わったこと（承認の待ちを含む）を event stream で待つ。この run の返事の文字の差分と区切りは onProgress に渡す。
+    /// - settled: この run の終わりか承認の待ちを見た（状態は GET で読み直す）。
+    /// - refused: stream の要求が 401（ほかの要求の 401 と同じく、接続の拒否）。
+    /// - unavailable: 未対応・200 以外・切断・取消。呼び出し側は今の poll だけで進む。
+    func awaitRunSignal(id: String, onProgress: @escaping @Sendable (HermesRunProgress) -> Void,
+                        onFirstLine: (@Sendable () -> Void)? = nil,
+                        isolation: isolated (any Actor)? = nil) async -> HermesRunSignal {
+        guard Self.isValidRunID(id), !Task.isCancelled else { return .unavailable }
+        let request = authorizedRequest("GET", path: "v1/runs/\(id)/events", headers: ["Accept": "text/event-stream"],
+                                        timeout: Self.eventStreamIdleTimeout)
+        let reader = HermesRunEventReader(runID: id, onProgress: onProgress, onFirstLine: onFirstLine)
+        do {
+            let settled = try await transport.readLines(request, until: { reader.read($0) })
+            return settled == true ? .settled : .unavailable
+        } catch HermesClientError.unauthorized {
+            return .refused
+        } catch {
+            return .unavailable
+        }
+    }
+
+    /// stream の無通信の上限。Hermes は 10 秒ごとに keepalive の comment を送る（api_server.py の SSE keepalive）。
+    static let eventStreamIdleTimeout: TimeInterval = 30
 
     /// 設定に出すモデルの候補。Hermes の native inventory（未設定の provider は含めない）を読む。
     /// 401 はほかの要求と同じ `.unauthorized`、ほかの失敗はその HTTP status。
@@ -157,15 +182,20 @@ actor HermesRunClient {
                           query: [URLQueryItem] = [], timeout: TimeInterval? = nil,
                           isolation: isolated (any Actor)? = nil) async throws -> HermesHTTPResponse {
         try Task.checkCancellation()
+        let request = authorizedRequest(method, path: path, headers: headers, body: body, query: query,
+                                        timeout: min(timeout ?? requestTimeout, requestTimeout))
+        let response = try await transport.send(request)
+        if response.statusCode == 401 { throw HermesClientError.unauthorized }
+        return response
+    }
+
+    private nonisolated func authorizedRequest(_ method: String, path: String, headers: [String: String],
+                                               body: Data? = nil, query: [URLQueryItem] = [], timeout: TimeInterval) -> HermesHTTPRequest {
         var authenticated = headers
         authenticated["Authorization"] = "Bearer \(credential.apiKey)"
         var url = endpoint.appending(path: path)
         if !query.isEmpty { url.append(queryItems: query) }
-        let request = HermesHTTPRequest(method: method, url: url,
-                                        headers: authenticated, body: body, timeout: min(timeout ?? requestTimeout, requestTimeout))
-        let response = try await transport.send(request)
-        if response.statusCode == 401 { throw HermesClientError.unauthorized }
-        return response
+        return HermesHTTPRequest(method: method, url: url, headers: authenticated, body: body, timeout: timeout)
     }
 
     // Cleanup combines this inactivity limit with its own wall-clock budget.
@@ -316,5 +346,59 @@ struct HermesSessionMessage: Decodable, Equatable, Sendable {
     /// 形を問わず 1 要素として読み飛ばす。
     private struct Ignored: Decodable {
         init(from decoder: any Decoder) throws {}
+    }
+}
+
+/// 1 本の event stream の `data:` 行を読む。ほかの run の event と、同じ seq の重なり（replay と live の境目）は捨てる。
+/// 前の event が欠けたこと（replay.truncated、seq の飛び、0 から始まらない replay）は discontinuous で知らせる。
+/// transport は 1 本の stream の行を順に渡すので、呼ばれるのは同時に 1 回だけ。
+private final class HermesRunEventReader: @unchecked Sendable {
+    private static let settlementEvents = Set(HermesRunStatus.terminal.map { "run.\($0.rawValue)" } + ["approval.request"])
+    private static let segmentEvents: Set<String> = ["message.interim", "tool.started"]
+    private struct Payload: Decodable {
+        let event: String
+        let run_id: String
+        let delta: String?
+        let seq: Int?
+    }
+
+    private let runID: String
+    private let onProgress: @Sendable (HermesRunProgress) -> Void
+    private var onFirstLine: (@Sendable () -> Void)?
+    private let lock = NSLock()
+    private var lastSeq: Int?
+
+    init(runID: String, onProgress: @escaping @Sendable (HermesRunProgress) -> Void, onFirstLine: (@Sendable () -> Void)?) {
+        self.runID = runID
+        self.onProgress = onProgress
+        self.onFirstLine = onFirstLine
+    }
+
+    /// この run の終わりか承認の待ちなら true（読むのをやめる）。
+    func read(_ line: String) -> Bool {
+        // Count the opening SSE comment too. The transport delivers lines serially.
+        if let onFirstLine {
+            self.onFirstLine = nil
+            onFirstLine()
+        }
+        guard line.hasPrefix("data:") else { return false }
+        let data = Data(line.dropFirst(5).drop { $0 == " " }.utf8)
+        guard let payload = try? JSONDecoder().decode(Payload.self, from: data), payload.run_id == runID else { return false }
+        enum Order { case repeated, next, afterGap }
+        let order: Order = lock.withLock {
+            guard let seq = payload.seq else { return .next }
+            defer { lastSeq = max(seq, lastSeq ?? seq) }
+            if let lastSeq { return seq <= lastSeq ? .repeated : (seq == lastSeq + 1 ? .next : .afterGap) }
+            return seq == 0 ? .next : .afterGap
+        }
+        if order == .repeated { return false }
+        if order == .afterGap || payload.event == "replay.truncated" { onProgress(.discontinuous) }
+        if Self.settlementEvents.contains(payload.event) { return true }
+        if payload.event == "message.delta", let delta = payload.delta, !delta.isEmpty {
+            onProgress(.text(delta))
+        } else if Self.segmentEvents.contains(payload.event) {
+            onProgress(.segmentEnded)
+        }
+        return false
     }
 }

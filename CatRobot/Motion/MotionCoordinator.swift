@@ -51,7 +51,7 @@ final class MotionCoordinator: RobotMotionControlling {
         let command: RobotCommand
         let admittedStatusVersion: UInt64
         let requiresStart: Bool
-        let speechAt: TimeInterval
+        let speechAt: TimeInterval?
         let previousWait: TimeInterval
         var writtenAt: TimeInterval?
         var startedAt: TimeInterval?
@@ -139,7 +139,7 @@ final class MotionCoordinator: RobotMotionControlling {
         guard turn?.valid == true else { return rejected(.invalidated, for: id) }
         guard ready, let limits = snapshot.limits, let status = snapshot.status else { return rejected(.unavailable, for: id) }
         guard (1...3).contains(request.repeats) else { return rejected(.invalidArguments, for: id) }
-        let repeats = request.gesture == .center || request.gesture == .lookAtUser ? 1 : request.repeats
+        let repeats = request.effectiveRepeats
         var expectedStatus = status
         if let pending = turn?.pending.last { expectedStatus = restAfter(command(for: pending.request, current: status), current: status) }
         else if let active { expectedStatus = restAfter(active.command, current: status) }
@@ -159,7 +159,7 @@ final class MotionCoordinator: RobotMotionControlling {
             record(.reserved, turn: id, result: .budgetExceeded)
             return .budgetExceeded
         }
-        if turn?.speechAt != nil, active != nil, turn?.waitingSince == nil { turn?.waitingSince = clock.now }
+        if turn?.speechAt != nil || request.startsBeforeSpeech, active != nil, turn?.waitingSince == nil { turn?.waitingSince = clock.now }
         record(.reserved, turn: id, result: .reserved)
         cancelAuto()
         service()
@@ -522,8 +522,9 @@ final class MotionCoordinator: RobotMotionControlling {
         if active == nil, autoTask == nil, stopTask == nil, atRest, strengthTask == nil,
            mode == .conversation || mode == .settings { applyStrengthIfNeeded() }
         if active == nil, autoTask == nil, stopTask == nil, strengthTask == nil,
-           mode == .conversation, atRest || ownsTracking, turn?.valid == true, turn?.speechAt != nil,
-           var next = turn?.pending.first, let limits = snapshot.limits, let status = snapshot.status {
+           mode == .conversation, atRest || ownsTracking, turn?.valid == true,
+           var next = turn?.pending.first, turn?.speechAt != nil || next.request.startsBeforeSpeech,
+           let limits = snapshot.limits, let status = snapshot.status {
             let prediction = estimate(next.request, limits: limits, current: status)
             if next.ordinal > 1, turn!.completedSeconds + prediction > 4 + 0.000_001 {
                 record(.discarded, turn: turn?.id, cycle: next.id, result: .budgetExceeded)
@@ -554,7 +555,7 @@ final class MotionCoordinator: RobotMotionControlling {
         default: requiresStart = false
         }
         active = .init(plan: plan, turn: turn.id, token: token, command: command, admittedStatusVersion: statusVersion,
-                       requiresStart: requiresStart, speechAt: turn.speechAt!, previousWait: turn.cycleWait)
+                       requiresStart: requiresStart, speechAt: turn.speechAt, previousWait: turn.cycleWait)
         if !turn.pending.isEmpty { self.turn?.waitingSince = clock.now }
         record(.eligible, turn: turn.id, cycle: plan.id, previousWait: turn.cycleWait)
         let link = link, connection = snapshot.connectionID
@@ -575,7 +576,7 @@ final class MotionCoordinator: RobotMotionControlling {
         sending = nil
         let active = active!
         if active.plan.request.gesture == .tilt { nextTiltLeft.toggle() }
-        record(.sent, turn: active.turn, cycle: id, speechToSend: clock.now - active.speechAt,
+        record(.sent, turn: active.turn, cycle: id, speechToSend: active.speechAt.map { clock.now - $0 },
                previousWait: active.previousWait)
         processActiveStatus()
     }

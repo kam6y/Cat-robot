@@ -33,7 +33,8 @@ final class FaceExpressionCoordinator: FaceExpressionControlling {
         guard visible else { return .unavailable }
         guard let current = turn, current.id == id,
               !current.generationFinished, !current.speechFinished else { return .invalidated }
-        if current.speechStarted {
+        if current.speechStarted || request.startsBeforeSpeech {
+            turn?.pending = nil
             show(request)
         } else {
             turn?.pending = request

@@ -13,7 +13,7 @@ final class HermesConversationServiceTests: XCTestCase {
     private static let sessionNotFound = FakeHermesServer.Reply.json(404, #"{"error":{"code":"session_not_found"}}"#)
 
     private func makeService(_ server: FakeHermesServer,
-                             records: InMemoryHermesSessionRecordStore = InMemoryHermesSessionRecordStore(),
+                             records: any HermesSessionRecordStore = InMemoryHermesSessionRecordStore(),
                              connection: HermesConnection?? = nil,
                              provider: (@Sendable () async -> HermesConnection?)? = nil,
                              deadline: Duration = .seconds(10),
@@ -321,6 +321,216 @@ final class HermesConversationServiceTests: XCTestCase {
         XCTAssertEqual(stops.map(\.url.path), ["/v1/runs/run-1/stop"])
         let record = await records.record
         XCTAssertEqual(record?.unsettledRunIDs, ["run-1"])
+    }
+
+    // MARK: - run の終わりの知らせ（event stream）
+
+    private static func event(_ name: String, run: String = "run-1", fields: String = "") -> [String] {
+        ["id: 0", #"data: {"event": "\#(name)", "run_id": "\#(run)", "timestamp": 1.0\#(fields)}"#, ""]
+    }
+
+    /// 起こされるまで poll の待ちが明けない時計で、ターンが有限の時間に終わるか（終わらなければ失敗にする）。
+    /// 確かめた後は、ターンが終わるまで時計を起こし続ける（失敗した試験でも止まらないように）。
+    private func reply(within seconds: TimeInterval, from service: HermesConversationService, to prompt: String,
+                       clock: GatedSleepHermesClock, before: () async -> Void = {}) async throws -> Result<[String], Error> {
+        let delivered = expectation(description: "the turn ends without waiting the poll interval")
+        let finished = TurnFinished()
+        let consumer = Task { () -> Result<[String], Error> in
+            let result: Result<[String], Error>
+            do { result = .success(try await collectReplies(try await service.streamReply(to: prompt))) }
+            catch { result = .failure(error) }
+            await finished.mark()
+            delivered.fulfill()
+            return result
+        }
+        await before()
+        await fulfillment(of: [delivered], timeout: seconds)
+        for _ in 0..<400 {
+            if await finished.value { break }
+            await clock.wake()
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return await consumer.value
+    }
+
+    /// run の終わりの event が届いたら、poll の間隔を待たずに状態を読み直す。話す文は GET の output だけで、event の文は使わない。
+    /// event が poll の待ちより先に届いても失われない。stream の要求は状態の照会と同じ鍵で、event stream を求める。
+    func testACompletionEventWakesThePollWithoutWaitingTheInterval() async throws {
+        let clock = GatedSleepHermesClock()
+        let server = FakeHermesServer(
+            runs: [hermesAccepted("run-1")],
+            polls: ["run-1": [.gated("first-poll", hermesRun("run-1", "running")),
+                              hermesRun("run-1", "completed", output: "こんにちは")]],
+            events: ["run-1": .lines([": open"] + Self.event("message.delta", fields: #", "delta": "こん""#)
+                                     + Self.event("run.completed", fields: #", "output": "event の文""#), holdOpen: true)])
+        let service = makeService(server, clock: clock)
+        let result = try await reply(within: 2, from: service, to: "やあ", clock: clock) {
+            await server.waitForClosedEventStreams(1)
+            await server.release("first-poll")
+        }
+        XCTAssertEqual(try result.get(), ["こんにちは"])
+        let polls = await server.requests.filter { $0.method == "GET" && $0.url.path == "/v1/runs/run-1" }
+        XCTAssertEqual(polls.count, 2)
+        let events = await server.eventRequests
+        XCTAssertEqual(events.map(\.url.path), ["/v1/runs/run-1/events"])
+        XCTAssertEqual(events.first?.headers["Accept"], "text/event-stream")
+        XCTAssertEqual(events.first?.headers["Authorization"], "Bearer client-key")
+    }
+
+    /// 承認の待ちを知らせる event でも poll を起こし、今と同じく stop して失敗にする。
+    func testAnApprovalEventWakesThePollIntoTheExistingStop() async throws {
+        let clock = GatedSleepHermesClock()
+        let server = FakeHermesServer(
+            runs: [hermesAccepted("run-1")],
+            polls: ["run-1": [hermesRun("run-1", "running"), hermesRun("run-1", "waiting_for_approval")]],
+            events: ["run-1": .lines(Self.event("approval.request"), holdOpen: true)])
+        let service = makeService(server, clock: clock)
+        let result = try await reply(within: 2, from: service, to: "ファイルを消して", clock: clock)
+        guard case .failure(let error) = result else { return XCTFail("an approval request is never answered") }
+        XCTAssertEqual(error as? ConversationServiceError, .modelGenerationFailed)
+        let stops = await server.stops
+        XCTAssertEqual(stops.map(\.url.path), ["/v1/runs/run-1/stop"])
+    }
+
+    /// event stream の 401 は、照会の 401 と同じく、この接続の拒否として記録する。拒否の後は照会も送信もしない。
+    func testAnUnauthorizedEventStreamRefusesTheConnectionLikeAPoll() async throws {
+        let clock = GatedSleepHermesClock()
+        let server = FakeHermesServer(
+            runs: [hermesAccepted("run-1")],
+            polls: ["run-1": [hermesRun("run-1", "running"), hermesRun("run-1", "completed", output: "拒否の後に読んではいけない返事")]],
+            events: ["run-1": .unauthorized])
+        let service = makeService(server, clock: clock)
+        let result = try await reply(within: 2, from: service, to: "ねえ", clock: clock)
+        guard case .failure(let error) = result else { return XCTFail("the refused key ends the turn") }
+        XCTAssertEqual(error as? ConversationServiceError, .modelUnavailable(.hermesUnauthorized))
+        let availability = await service.availability()
+        XCTAssertEqual(availability, .hermesUnauthorized)
+        // stream と最初の照会は並んで走るので、最初の照会が拒否の前に出ることはある。拒否の後の照会はない。
+        let requests = await server.requests.map { "\($0.method) \($0.url.path)" }
+        XCTAssertTrue(["POST /v1/runs", "GET /v1/runs/run-1"].starts(with: requests) && requests.first == "POST /v1/runs",
+                      "no poll after the stream's refusal: \(requests)")
+        let stops = await server.stops
+        XCTAssertEqual(stops, [], "no stop under the refused key")
+        let events = await server.eventRequests
+        XCTAssertEqual(events.count, 1)
+    }
+
+    /// 照会が completed を返す途中で stream の 401 が届いたら、その completed は使わない（拒否が先に決まる）。
+    func testAStreamRefusalDuringAPollThatReturnsCompletedWins() async throws {
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1")],
+            polls: ["run-1": [.gated("completing-poll", hermesRun("run-1", "completed", output: "遅い返事"))]],
+            capabilities: [.json(200, "{}")], events: ["run-1": .gatedRefusal("stream-401")])
+        let service = makeService(server)
+        let stream = try await service.streamReply(to: "ねえ")
+        await server.waitUntilBlocked("completing-poll")
+        await server.waitUntilBlocked("stream-401")
+        await server.release("stream-401")
+        await waitUntilRefused(service)
+        await service.recheckAvailability()
+        let availability = await service.availability()
+        XCTAssertEqual(availability, .available)
+        await server.release("completing-poll")
+        let error = await failure(of: stream)
+        XCTAssertEqual(error as? ConversationServiceError, .modelUnavailable(.hermesUnauthorized))
+        let requests = await server.requests.map { "\($0.method) \($0.url.path)" }
+        XCTAssertEqual(requests, ["POST /v1/runs", "GET /v1/runs/run-1", "GET /v1/capabilities"])
+        let availabilityAfterTurn = await service.availability()
+        XCTAssertEqual(availabilityAfterTurn, .available)
+    }
+
+    func testARefusalDuringSubmissionPreventsOpeningTheEventStream() async throws {
+        let server = FakeHermesServer(runs: [.gated("submission", hermesAccepted("run-1"))], history: [Self.refused])
+        let service = makeService(server)
+        let stream = try await service.streamReply(to: "ねえ")
+        await server.waitUntilBlocked("submission")
+        do { _ = try await service.transcript(); XCTFail("expected a refused history request") }
+        catch { XCTAssertEqual(error as? ConversationServiceError, .modelUnavailable(.hermesUnauthorized)) }
+        await server.release("submission")
+        let error = await failure(of: stream)
+        XCTAssertEqual(error as? ConversationServiceError, .modelUnavailable(.hermesUnauthorized))
+        let events = await server.eventRequests
+        XCTAssertTrue(events.isEmpty, "a known-refused key cannot open a new event connection")
+    }
+
+    /// 文字の差分・途中の解説・tool の event・ほかの run の終わりでは poll を起こさない。
+    func testTextToolAndOtherRunEventsNeverWakeThePoll() async throws {
+        let clock = GatedSleepHermesClock()
+        let lines = Self.event("message.delta", fields: #", "delta": "うん""#)
+            + Self.event("message.interim", fields: #", "text": "調べています", "already_streamed": true"#)
+            + Self.event("tool.started", fields: #", "tool": "web_search""#)
+            + Self.event("run.completed", run: "run-other", fields: #", "output": "別の run""#)
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1")],
+                                      polls: ["run-1": [hermesRun("run-1", "running"), hermesRun("run-1", "completed", output: "うん")]],
+                                      events: ["run-1": .lines(lines, holdOpen: true)])
+        let service = makeService(server, clock: clock)
+        let consumer = Task { try await collectReplies(try await service.streamReply(to: "ねえ")) }
+        await clock.waitUntilAsleep()
+        try? await Task.sleep(for: .milliseconds(200))
+        let polls = await server.requests.filter { $0.url.path == "/v1/runs/run-1" }.count
+        XCTAssertEqual(polls, 1, "only the end of this run wakes the poll")
+        await clock.wake()
+        let outputs = try await consumer.value
+        XCTAssertEqual(outputs, ["うん"])
+        let events = await server.eventRequests
+        XCTAssertEqual(events.count, 1)
+    }
+
+    /// event stream が使えない（未対応・404・切断）ときは、今の poll だけで終わる。POST を送り直さない。
+    func testAnUnavailableEventStreamFallsBackToThePoll() async throws {
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1")],
+                                      polls: ["run-1": [hermesRun("run-1", "running"), hermesRun("run-1", "completed", output: "うん")]],
+                                      events: ["run-1": .unavailable])
+        let service = makeService(server)
+        let outputs = try await collectReplies(try await service.streamReply(to: "ねえ"))
+        XCTAssertEqual(outputs, ["うん"])
+        let posts = await server.runPosts
+        XCTAssertEqual(posts.count, 1)
+        let events = await server.eventRequests
+        XCTAssertEqual(events.map(\.url.path), ["/v1/runs/run-1/events"])
+    }
+
+    /// 取り消したら event stream も閉じる。
+    func testCancellingTheTurnClosesTheEventStream() async throws {
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1")],
+                                      polls: ["run-1": [.gated("poll", hermesRun("run-1", "completed", output: "遅い返事"))]],
+                                      events: ["run-1": .lines([": open"], holdOpen: true)])
+        let service = makeService(server)
+        let consumer = Task { try await collectReplies(try await service.streamReply(to: "ねえ")) }
+        await server.waitUntilBlocked("poll")
+        let opened = await pollUntil { await server.eventRequests.count == 1 }
+        XCTAssertTrue(opened)
+        consumer.cancel()
+        await server.waitForClosedEventStreams(1)
+        let closed = await server.closedEventStreams
+        XCTAssertEqual(closed, 1, "cancel closes the stream even while status is still in flight")
+        await server.release("poll")
+        _ = await consumer.result
+    }
+
+    /// 写真のターンは 2 回の run の両方で知らせを使う。1 回目の stream は、端末が動く前に閉じている。
+    func testBothPhotoRunsWakeOnTheirEventsAndTheFirstStreamClosesBeforeTheDeviceActs() async throws {
+        let clock = GatedSleepHermesClock()
+        let gate = ConversationTestGate()
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "画像を取得しました。", jpeg: Data([0xFF, 0xD8])), gate: gate)
+        let server = FakeHermesServer(
+            runs: [hermesAccepted("run-1"), hermesAccepted("run-2")],
+            polls: ["run-1": [hermesRun("run-1", "running"), hermesRun("run-1", "completed", output: Self.lookAndSmile)],
+                    "run-2": [hermesRun("run-2", "running"), hermesRun("run-2", "completed", output: "見えたよ")]],
+            events: ["run-1": .lines(Self.event("run.completed"), holdOpen: true),
+                     "run-2": .lines(Self.event("run.completed", run: "run-2"), holdOpen: true)])
+        let service = makeService(server, clock: clock, device: device)
+        let result = try await reply(within: 3, from: service, to: "これ見て", clock: clock) {
+            for _ in 0..<400 {
+                if !(await device.plans.isEmpty) { break }
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            let closedBeforeDevice = await server.closedEventStreams
+            XCTAssertEqual(closedBeforeDevice, 1, "the first run's stream is closed before the camera works")
+            await gate.open()
+        }
+        XCTAssertEqual(try result.get(), ["見えたよ"])
+        let events = await server.eventRequests
+        XCTAssertEqual(events.map(\.url.path), ["/v1/runs/run-1/events", "/v1/runs/run-2/events"])
     }
 
     // MARK: - 取消と遅延応答
@@ -673,8 +883,147 @@ final class HermesConversationServiceTests: XCTestCase {
 
     // MARK: - 端末の動作（look・move_head・express）
 
+    func testStreamedLookUploadsThePhotoOnceWhileTheFirstRunIsStillPending() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮影できたよ", jpeg: Self.jpeg))
+        let lines = [#"data: {"event":"message.delta","run_id":"run-1","delta":"CAROT_"}"#,
+                     #"data: {"event":"message.delta","run_id":"run-1","delta":"ACTIONS\n{\"look\":"}"#,
+                     #"data: {"event":"message.delta","run_id":"run-1","delta":"true,\"express\":{\"expression\":\"happy\"}}"}"#]
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1"), hermesAccepted("run-2")],
+                                      polls: ["run-1": [.gated("first-final", hermesRun("run-1", "completed", output: Self.lookAndSmile))],
+                                              "run-2": [hermesRun("run-2", "completed", output: "青だよ。")]],
+                                      events: ["run-1": .lines(lines, holdOpen: true)])
+        let service = makeService(server, device: device)
+        let timing = RecordingReplyTraceSink()
+        let result = Task {
+            try await ReplyTraceContext.$current.withValue(ReplyTrace(sink: timing, now: { 0 })) {
+                try await collectReplies(try await service.streamReply(to: "見て"))
+            }
+        }
+        await server.waitUntilBlocked("first-final")
+        let uploaded = await pollUntil { await server.runPosts.count == 2 }
+        XCTAssertTrue(uploaded, "a complete look directive starts uploading before the first final result")
+        let early = await device.plans
+        XCTAssertEqual(early.filter { $0.look == true }.count, 1)
+        XCTAssertEqual(early.compactMap { $0.express?.expression }, ["happy"])
+        await server.release("first-final")
+        let replies = try await result.value
+        XCTAssertEqual(replies.last, "青だよ。")
+        XCTAssertFalse(replies.contains { $0.contains(HermesDeviceActions.marker) })
+        let all = await device.plans, posts = await server.runPosts
+        XCTAssertEqual(all.filter { $0.look == true }.count, 1)
+        XCTAssertEqual(all.compactMap { $0.express?.expression }, ["happy"])
+        XCTAssertEqual(posts.count, 2)
+        let content = (posts.last?.jsonObject?["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]]
+        XCTAssertTrue(content?.contains { $0["type"] as? String == "image_url" } == true)
+        XCTAssertEqual(timing.events.filter { $0.tool == nil }.map(\.point),
+                       [.hermesPostStarted, .hermesRunAccepted, .hermesFirstEventLine, .hermesFirstDelta])
+        XCTAssertEqual(timing.events.filter { $0.tool == .look }.map(\.point), [.hermesPostStarted, .hermesRunAccepted])
+    }
+
     private static let lookAndSmile = "CAROT_ACTIONS\n" + #"{"look":true,"express":{"expression":"happy"}}"#
     private static let jpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0xFF, 0xD9])
+
+    // MARK: - 流れてきた look（撮影と続きの run を、最初の run の確定を待たずに 1 回だけ）
+
+    private func earlyPhotoTurn(first final: FakeHermesServer.Reply, second: FakeHermesServer.Reply,
+                                device: DeviceActionRecorder, secondEvents: FakeHermesServer.EventScript = .unavailable)
+        -> (FakeHermesServer, HermesConversationService) {
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1"), hermesAccepted("run-2")],
+                                      polls: ["run-1": [.gated("first-final", final)], "run-2": [second]],
+                                      events: ["run-1": .lines(Self.streamed(Self.lookAndSmile, cut: 20), holdOpen: true),
+                                               "run-2": secondEvents])
+        return (server, makeService(server, device: device))
+    }
+
+    private static func stopPaths(_ server: FakeHermesServer) async -> [String] {
+        await server.requests.map(\.url.path).filter { $0.hasSuffix("/stop") }
+    }
+
+    /// 確定した指示で表情だけが変わっても、同じ look なら写真と続きの run はそのまま使う（JPEG は 1 枚、POST は 2 回）。
+    func testAChangedFaceWithTheSameStreamedLookReusesThePhotoAndTheSecondRun() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮影できたよ", jpeg: Self.jpeg))
+        let final = "CAROT_ACTIONS\n" + #"{"look":true,"express":{"expression":"curious"}}"#
+        let (server, service) = earlyPhotoTurn(first: hermesRun("run-1", "completed", output: final),
+                                               second: hermesRun("run-2", "completed", output: "青だよ。"), device: device)
+        let result = Task { try await collectReplies(try await service.streamReply(to: "見て")) }
+        await server.waitUntilBlocked("first-final")
+        let uploaded = await pollUntil { await server.runPosts.count == 2 }
+        XCTAssertTrue(uploaded)
+        await server.release("first-final")
+        let replies = try await result.value
+        XCTAssertEqual(replies, ["青だよ。"])
+        let plans = await device.plans, posts = await server.runPosts
+        XCTAssertEqual(posts.count, 2, "the same look reuses the photo and its second run")
+        let images = posts.filter { request in
+            ((request.jsonObject?["input"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])?
+                .contains { $0["type"] as? String == "image_url" } == true
+        }
+        XCTAssertEqual(images.count, 1)
+        XCTAssertEqual(plans.filter { $0.look == true }.count, 1)
+        XCTAssertEqual(plans.compactMap { $0.express?.expression }, ["happy", "curious"])
+        let stops = await Self.stopPaths(server)
+        XCTAssertTrue(stops.isEmpty)
+    }
+
+    /// 続きの run を送った後、最初の run の確定の前に取り消したら、重なった 2 本とも stop し、stream も 2 本とも閉じる。
+    func testCancellingAfterTheEarlyPhotoPostStopsBothRuns() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮影できたよ", jpeg: Self.jpeg))
+        let (server, service) = earlyPhotoTurn(first: hermesRun("run-1", "completed", output: Self.lookAndSmile),
+                                               second: .gated("second-final", hermesRun("run-2", "completed", output: "青だよ。")),
+                                               device: device, secondEvents: .lines([], holdOpen: true))
+        let consumer = Task { try await collectReplies(try await service.streamReply(to: "見て")) }
+        await server.waitUntilBlocked("first-final")
+        await server.waitUntilBlocked("second-final")
+        consumer.cancel()
+        let stopped = await pollUntil {
+            let stops = await Self.stopPaths(server)
+            return stops.contains("/v1/runs/run-1/stop") && stops.contains("/v1/runs/run-2/stop")
+        }
+        XCTAssertTrue(stopped, "both overlapping runs are stopped")
+        await server.waitForClosedEventStreams(2)
+        let closed = await server.closedEventStreams
+        XCTAssertEqual(closed, 2)
+        await server.release("first-final")
+        await server.release("second-final")
+        _ = await consumer.result
+        let plans = await device.plans, posts = await server.runPosts
+        XCTAssertEqual(plans.filter { $0.look == true }.count, 1)
+        XCTAssertEqual(plans.compactMap { $0.express?.expression }, ["happy"])
+        XCTAssertEqual(posts.count, 2)
+    }
+
+    /// 確定した最初の返事が look を残さない（普通の返事）なら、早く送った続きの run を止め、最初の返事を読む。
+    func testAnOrdinaryFirstAnswerStopsTheEarlyPhotoRun() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮影できたよ", jpeg: Self.jpeg))
+        let (server, service) = earlyPhotoTurn(first: hermesRun("run-1", "completed", output: "見なくても分かるよ。"),
+                                               second: .cooperativelyGated("second-poll"), device: device)
+        let result = Task { try await collectReplies(try await service.streamReply(to: "見て")) }
+        await server.waitUntilBlocked("first-final")
+        await server.waitUntilBlocked("second-poll")
+        await server.release("first-final")
+        let replies = try await result.value
+        XCTAssertEqual(replies, ["見なくても分かるよ。"])
+        let stopped = await pollUntil { await Self.stopPaths(server) == ["/v1/runs/run-2/stop"] }
+        XCTAssertTrue(stopped, "the unused photo run is not left running")
+        let plans = await device.plans
+        XCTAssertEqual(plans.filter { $0.look == true }.count, 1)
+        XCTAssertEqual(plans.compactMap { $0.express?.expression }, ["happy"])
+    }
+
+    /// 最初の run が失敗したら、ターンは失敗し、早く送った続きの run も止める。
+    func testAFailedFirstRunStopsTheEarlyPhotoRun() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮影できたよ", jpeg: Self.jpeg))
+        let (server, service) = earlyPhotoTurn(first: hermesRun("run-1", "failed"),
+                                               second: .cooperativelyGated("second-poll"), device: device)
+        let stream = try await service.streamReply(to: "見て")
+        await server.waitUntilBlocked("first-final")
+        await server.waitUntilBlocked("second-poll")
+        await server.release("first-final")
+        let error = await failure(of: stream)
+        XCTAssertEqual(error as? ConversationServiceError, .modelGenerationFailed)
+        let stopped = await pollUntil { await Self.stopPaths(server) == ["/v1/runs/run-2/stop"] }
+        XCTAssertTrue(stopped)
+    }
 
     /// 制御の返事は読み上げず、端末で 1 回だけ実行して、同じ session に続きを 1 回送る。続きの返事だけを話す。
     func testAControlReplyRunsTheDeviceOnceAndOnlyTheContinuationIsSpoken() async throws {
@@ -716,6 +1065,309 @@ final class HermesConversationServiceTests: XCTestCase {
         XCTAssertTrue(text.contains("画像を取得しました"))
         let image = try XCTUnwrap((parts.last?["image_url"] as? [String: Any])?["url"] as? String)
         XCTAssertEqual(image, "data:image/jpeg;base64," + Self.jpeg.base64EncodedString())
+    }
+
+    // MARK: - 流れてきた指示で早く動かす（首・表情。部品ごとに 1 回）
+
+    func testEquivalentBodyDirectivesWithExplicitDefaultsRunOnlyOnce() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback())
+        let final = "CAROT_ACTIONS\n" + #"{"move_head":{"gesture":"NOD","intensity":"SMALL","repeats":1},"express":{"expression":"Happy","hold_seconds":3}}"# + "\nこんにちは。"
+        let (server, service) = streamedTurn(Self.nodAndSmile, cut: 30, final: final, device: device)
+        let replies = Task { try await collectReplies(try await service.streamReply(to: "こんにちは")) }
+        await server.waitUntilBlocked("first-final")
+        let started = await pollUntil { await device.plans.count == 1 }
+        XCTAssertTrue(started)
+        await server.release("first-final")
+        _ = try await replies.value
+        let plans = await device.plans
+        XCTAssertEqual(plans.count, 1, "equivalent device commands must not restart the face or nod twice")
+    }
+
+    func testConfirmedPhotoAnswerWaitsForItsDurableHistoryDisposition() async throws {
+        let records = PhotoAdoptionStore()
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮影できたよ", jpeg: Self.jpeg))
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1"), hermesAccepted("run-2")],
+            polls: ["run-1": [.gated("first-final", hermesRun("run-1", "completed", output: Self.lookAndSmile))],
+                    "run-2": [hermesRun("run-2", "completed", output: "青だよ。")]],
+            events: ["run-1": .lines(Self.streamed(Self.lookAndSmile, cut: 12), holdOpen: true)])
+        let service = makeService(server, records: records, device: device)
+        let premature = expectation(description: "a confirmed photo answer survives an immediate relaunch")
+        premature.isInverted = true
+        let result = Task {
+            let replies = try await collectReplies(try await service.streamReply(to: "見て"))
+            if await records.load()?.unadoptedPhotoIDs != nil { premature.fulfill() }
+            return replies
+        }
+        await server.waitUntilBlocked("first-final")
+        let uploaded = await pollUntil { await server.runPosts.count == 2 }
+        XCTAssertTrue(uploaded)
+        await server.release("first-final")
+        await records.beforeAdoption.waitUntilEntered()
+        await fulfillment(of: [premature], timeout: 0.15)
+        await records.beforeAdoption.open()
+        let replies = try await result.value
+        XCTAssertEqual(replies, ["青だよ。"])
+    }
+
+    func testHistoryAfterACompletedSpeculativePhotoIsDiscarded() async throws {
+        let keys = [UUID(), UUID()]
+        let records = InMemoryHermesSessionRecordStore()
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮影できたよ", jpeg: Self.jpeg))
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1"), hermesAccepted("run-2")],
+            polls: ["run-1": [.gated("first-final", hermesRun("run-1", "completed", output: "こんにちは。"))],
+                    "run-2": [hermesRun("run-2", "completed", output: "青だよ。")]],
+            events: ["run-1": .lines(Self.streamed(Self.lookAndSmile, cut: 12), holdOpen: true)])
+        let service = makeService(server, records: records, keys: keys, device: device)
+        let reply = Task { try await collectReplies(try await service.streamReply(to: "何が見える？")) }
+        await server.waitUntilBlocked("first-final")
+        let completedPhoto = await pollUntil {
+            let record = await records.record
+            let paths = await server.requests.map(\.url.path)
+            return paths.contains("/v1/runs/run-2") && record?.unsettledRunIDs == ["run-1"]
+        }
+        XCTAssertTrue(completedPhoto)
+        await server.release("first-final")
+        let words = try await reply.value
+        XCTAssertEqual(words, ["こんにちは。"])
+        let generated = HermesDeviceResult.text(id: keys[1], cameraMessage: "撮影できたよ")
+        let pasted = HermesDeviceResult.text(id: UUID(), cameraMessage: "利用者が入力した文字。")
+        let history = try storedHistory([
+            ["role": "user", "content": "何が見える？"], ["role": "assistant", "content": "こんにちは。"],
+            ["role": "user", "content": generated], ["role": "assistant", "content": "青だよ。"],
+            ["role": "user", "content": pasted], ["role": "assistant", "content": "続き。"]
+        ])
+        let relaunched = makeService(FakeHermesServer(history: [history]), records: records)
+        let transcript = try await relaunched.transcript()
+        XCTAssertEqual(transcript, [.init(speaker: .user, text: "何が見える？"), .init(speaker: .cat, text: "こんにちは。"),
+                                    .init(speaker: .user, text: pasted), .init(speaker: .cat, text: "続き。")])
+    }
+
+    func testANewSegmentCanAddLookWithoutRepeatingTheEarlierExpression() async throws {
+        let smile = "CAROT_ACTIONS\n" + #"{"express":{"expression":"happy"}}"# + "\nうん。"
+        let events = Self.streamed(smile, cut: 22)
+            + [#"data: {"event":"message.interim","run_id":"run-1"}"#]
+            + Self.streamed(Self.lookAndSmile, cut: 25)
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1"), hermesAccepted("run-2")],
+            polls: ["run-1": [.gated("first-final", hermesRun("run-1", "completed", output: Self.lookAndSmile))],
+                    "run-2": [hermesRun("run-2", "completed", output: "青だよ。")]],
+            events: ["run-1": .lines(events, holdOpen: true)])
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮ったよ", jpeg: Self.jpeg))
+        let service = makeService(server, device: device)
+        let answer = Task { try await collectReplies(try await service.streamReply(to: "見て")) }
+        await server.waitUntilBlocked("first-final")
+        let uploaded = await pollUntil { await server.runPosts.count == 2 }
+        XCTAssertTrue(uploaded, "a later complete command also acts before the final answer")
+        await server.release("first-final")
+        _ = try await answer.value
+        let plans = await device.plans
+        XCTAssertEqual(plans.filter { $0.express != nil }.count, 1)
+        XCTAssertEqual(plans.filter { $0.look == true }.count, 1)
+    }
+
+    func testDroppedPhotoDoesNotHoldTheAnswerOrLoseAnOutstandingReceipt() async throws {
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1"), .cancellableReceipt("photo-receipt", hermesAccepted("run-2"))],
+            polls: ["run-1": [.gated("first-final", hermesRun("run-1", "completed", output: "こんにちは。"))],
+                    "run-2": [hermesRun("run-2", "running")]],
+            events: ["run-1": .lines(Self.streamed(Self.lookAndSmile, cut: 24), holdOpen: true)])
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮ったよ", jpeg: Self.jpeg))
+        let service = makeService(server, device: device)
+        let answer = expectation(description: "the authoritative answer proceeds before the photo receipt")
+        let task = Task {
+            let result = try await collectReplies(try await service.streamReply(to: "見て"))
+            XCTAssertEqual(result, ["こんにちは。"])
+            answer.fulfill()
+        }
+        await server.waitUntilBlocked("first-final")
+        await server.waitUntilBlocked("photo-receipt")
+        await server.release("first-final")
+        await fulfillment(of: [answer], timeout: 2)
+        let cancelled = await server.cancelledGates
+        XCTAssertFalse(cancelled.contains("photo-receipt"), "retain the receipt of a photo already submitted")
+        await server.release("photo-receipt")
+        _ = try await task.value
+        let stopped = await pollUntil { await Self.stopPaths(server).contains("/v1/runs/run-2/stop") }
+        XCTAssertTrue(stopped)
+        let posts = await server.runPosts
+        XCTAssertEqual(posts.count, 2)
+    }
+
+    /// 401 を受けたターンは、手動の確かめ直しで接続の拒否が消えても、後から届いた写真の受領の run に stop を送らない。
+    func testARefusedTurnSendsNothingForALatePhotoReceiptAfterARecheck() async throws {
+        let records = InMemoryHermesSessionRecordStore()
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1"), .cancellableReceipt("photo-receipt", hermesAccepted("run-2"))],
+            polls: ["run-1": [.gated("first-final", .json(401, "{}"))]],
+            capabilities: [.json(200, "{}")],
+            events: ["run-1": .lines(Self.streamed(Self.lookAndSmile, cut: 24), holdOpen: true)])
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮ったよ", jpeg: Self.jpeg))
+        let service = makeService(server, records: records, device: device)
+        let stream = try await service.streamReply(to: "見て")
+        await server.waitUntilBlocked("first-final")
+        await server.waitUntilBlocked("photo-receipt")
+        await server.release("first-final")
+        let error = await failure(of: stream)
+        XCTAssertEqual(error as? ConversationServiceError, .modelUnavailable(.hermesUnauthorized))
+        await service.recheckAvailability()
+        let rechecked = await service.availability()
+        XCTAssertEqual(rechecked, .available)
+        await server.release("photo-receipt")
+        let received = await pollUntil { await records.record?.unsettledRunIDs.contains("run-2") == true }
+        XCTAssertTrue(received, "the late receipt is still recorded")
+        let stopped = await pollUntil(timeout: .milliseconds(300)) { await !server.stops.isEmpty }
+        XCTAssertFalse(stopped, "a refused turn sends nothing more, even after the connection is rechecked")
+        let cancelled = await server.cancelledGates
+        XCTAssertFalse(cancelled.contains("photo-receipt"))
+    }
+
+    /// 撮影が長くかかっても、後の区切りの表情は撮影を待たずに動く。撮影と写真の続きは 1 回だけ。
+    func testALaterFaceDoesNotWaitForASlowCapture() async throws {
+        let look = "CAROT_ACTIONS\n" + #"{"look":true}"#
+        let curious = "CAROT_ACTIONS\n" + #"{"look":true,"express":{"expression":"curious"}}"#
+        try await checkFaceDuringCapture(initial: look, updated: Self.lookAndSmile, expected: ["happy"])
+        try await checkFaceDuringCapture(initial: Self.lookAndSmile, updated: curious, expected: ["happy", "curious"])
+    }
+
+    private func checkFaceDuringCapture(initial: String, updated: String, expected: [String]) async throws {
+        let camera = ConversationTestGate()
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮ったよ", jpeg: Self.jpeg), lookGate: camera)
+        let events = Self.streamed(initial, cut: 18)
+            + [#"data: {"event":"message.interim","run_id":"run-1"}"#]
+            + Self.streamed(updated, cut: 25)
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1"), hermesAccepted("run-2")],
+            polls: ["run-1": [.gated("first-final", hermesRun("run-1", "completed", output: updated))],
+                    "run-2": [hermesRun("run-2", "completed", output: "青だよ。")]],
+            events: ["run-1": .lines(events, holdOpen: true)])
+        let service = makeService(server, device: device)
+        let answer = Task { try await collectReplies(try await service.streamReply(to: "見て")) }
+        await server.waitUntilBlocked("first-final")
+        await camera.waitUntilEntered()
+        let smiled = await pollUntil { await device.completedExpressions == expected }
+        XCTAssertTrue(smiled, "the face moves while the capture is still running")
+        let postsWhileCapturing = await server.runPosts.count
+        XCTAssertEqual(postsWhileCapturing, 1)
+        await camera.open()
+        let uploaded = await pollUntil { await server.runPosts.count == 2 }
+        XCTAssertTrue(uploaded)
+        await server.release("first-final")
+        let replies = try await answer.value
+        XCTAssertEqual(replies, ["青だよ。"])
+        let plans = await device.plans
+        XCTAssertEqual(plans.filter { $0.look == true }.count, 1)
+        XCTAssertEqual(plans.compactMap { $0.express?.expression }, expected)
+    }
+
+    private static let nodAndSmile = "CAROT_ACTIONS\n" + #"{"move_head":{"gesture":"nod","intensity":"small"},"express":{"expression":"happy"}}"#
+
+    /// 最初の run の event stream に、その run の文字の差分を流す（JSON は wire と同じく 1 行）。
+    private static func streamed(_ text: String, cut: Int, run: String = "run-1") -> [String] {
+        [String(text.prefix(cut)), String(text.dropFirst(cut))].map { piece in
+            let data = try! JSONSerialization.data(withJSONObject: ["event": "message.delta", "run_id": run, "delta": piece])
+            return "data: " + String(decoding: data, as: UTF8.self)
+        }
+    }
+
+    private func streamedTurn(_ streamedText: String, cut: Int, final: String,
+                              device: DeviceActionRecorder) -> (FakeHermesServer, HermesConversationService) {
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1")],
+                                      polls: ["run-1": [.gated("first-final", hermesRun("run-1", "completed", output: final))]],
+                                      events: ["run-1": .lines(Self.streamed(streamedText, cut: cut), holdOpen: true)])
+        return (server, makeService(server, device: device))
+    }
+
+    /// 指示の JSON が届ききったら、最初の run の確定を待たずに首と表情を動かす。確定した指示が同じなら二度は動かさない。
+    func testAStreamedNeckAndFaceDirectiveMovesOnceBeforeTheFirstRunCompletes() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback())
+        let control = Self.nodAndSmile + "\nうん、いいね。"
+        let (server, service) = streamedTurn(control, cut: 20, final: control, device: device)
+        let result = Task { try await collectReplies(try await service.streamReply(to: "どう？")) }
+        await server.waitUntilBlocked("first-final")
+        let moved = await pollUntil { await device.plans.count == 1 }
+        XCTAssertTrue(moved, "a complete directive moves before the first run completes")
+        await server.release("first-final")
+        let replies = try await result.value
+        XCTAssertEqual(replies, ["うん、いいね。"])
+        let plans = await device.plans
+        XCTAssertEqual(plans.count, 1)
+        XCTAssertEqual(plans.first?.moveHead?.gesture, "nod")
+        XCTAssertEqual(plans.first?.express?.expression, "happy")
+    }
+
+    /// 確定した指示で変わった部品だけを動かす（同じ首はもう一度うなずかない）。
+    func testOnlyThePartsTheFinalDirectiveChangedRunAgain() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback())
+        let final = "CAROT_ACTIONS\n" + #"{"move_head":{"gesture":"nod","intensity":"small"},"express":{"expression":"sad"}}"# + "\nそうなんだ。"
+        let (server, service) = streamedTurn(Self.nodAndSmile + "\nうん、", cut: 30, final: final, device: device)
+        let result = Task { try await collectReplies(try await service.streamReply(to: "聞いて")) }
+        await server.waitUntilBlocked("first-final")
+        let moved = await pollUntil { await device.plans.count == 1 }
+        XCTAssertTrue(moved)
+        await server.release("first-final")
+        let replies = try await result.value
+        XCTAssertEqual(replies, ["そうなんだ。"])
+        let plans = await device.plans
+        XCTAssertEqual(plans.count, 2)
+        XCTAssertNil(plans.last?.moveHead, "the unchanged neck does not nod twice")
+        XCTAssertEqual(plans.last?.express?.expression, "sad")
+        XCTAssertNil(plans.last?.look)
+    }
+
+    /// 確定した返事が普通の返事なら、早く動いた分はそのままで、もう動かさない。
+    func testAnOrdinaryFinalAnswerAfterAStreamedDirectiveMovesNothingMore() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback())
+        let (server, service) = streamedTurn(Self.nodAndSmile + "\nうん、", cut: 25, final: "ふつうの返事だよ。", device: device)
+        let result = Task { try await collectReplies(try await service.streamReply(to: "ねえ")) }
+        await server.waitUntilBlocked("first-final")
+        let moved = await pollUntil { await device.plans.count == 1 }
+        XCTAssertTrue(moved)
+        await server.release("first-final")
+        let replies = try await result.value
+        XCTAssertEqual(replies, ["ふつうの返事だよ。"])
+        let plans = await device.plans
+        XCTAssertEqual(plans.count, 1)
+    }
+
+    /// 届ききっていない指示や崩れた指示では、早くは何も動かさない（確定した返事で決める）。
+    func testUnfinishedOrBrokenStreamedDirectivesMoveNothingEarly() async throws {
+        let nod = "CAROT_ACTIONS\n" + #"{"move_head":{"gesture":"nod","intensity":"small"}}"# + "\nうん。"
+        for (streamedText, final) in [(String(nod.prefix(30)), nod),
+                                      ("CAROT_ACTIONS\n" + #"{"move_head":"nod"}"# + "\nうん。", "CAROT_ACTIONS\n" + #"{"move_head":"nod"}"# + "\nうん。")] {
+            let device = DeviceActionRecorder(HermesDeviceFeedback())
+            let (server, service) = streamedTurn(streamedText, cut: 10, final: final, device: device)
+            let stream = try await service.streamReply(to: "ねえ")
+            await server.waitUntilBlocked("first-final")
+            let movedEarly = await pollUntil(timeout: .milliseconds(200)) { await device.plans.count > 0 }
+            XCTAssertFalse(movedEarly, "nothing moves before a valid directive is complete")
+            await server.release("first-final")
+            let error = await failure(of: stream)
+            let plans = await device.plans
+            if final == nod {
+                XCTAssertNil(error)
+                XCTAssertEqual(plans.count, 1, "the confirmed directive still moves once")
+            } else {
+                XCTAssertEqual(error as? ConversationServiceError, .modelGenerationFailed)
+                XCTAssertTrue(plans.isEmpty)
+            }
+        }
+    }
+
+    /// 動作のある接続では、制御の返事の言葉だけを確定前の本文として出す（marker と JSON は出さない）。
+    func testStreamedControlDraftsCarryOnlyTheWords() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback())
+        let control = Self.nodAndSmile + "\nうん、いいね。"
+        let (server, service) = streamedTurn(control, cut: 12, final: control, device: device)
+        let maybeDrafts = try await service.streamReplyDrafts(to: "どう？")
+        let drafts = try XCTUnwrap(maybeDrafts)
+        let log = DraftLog()
+        let reader = Task { for try await draft in drafts { await log.append(draft) } }
+        await server.waitUntilBlocked("first-final")
+        let spoke = await pollUntil { await log.drafts.contains(.provisional(segment: 1, text: "うん、いいね。")) }
+        XCTAssertTrue(spoke)
+        await server.release("first-final")
+        try await reader.value
+        let seen = await log.drafts
+        XCTAssertEqual(seen.last, .confirmed("うん、いいね。"))
+        for case .provisional(_, let text) in seen {
+            XCTAssertFalse(text.contains("CAROT") || text.contains("{"), "control leaked: \(text)")
+        }
     }
 
     func testNeckAndFaceRideWithTheFirstReply() async throws {
@@ -976,6 +1628,11 @@ final class HermesConversationServiceTests: XCTestCase {
         XCTAssertEqual(state, .ready)
         let reads = await server.requests.filter { $0.method == "GET" && $0.url.path.hasSuffix("/messages") }
         XCTAssertEqual(reads.count, 2, "the retry reads the history again")
+        for read in reads {
+            let query = URLComponents(url: read.url, resolvingAgainstBaseURL: false)?.queryItems
+            XCTAssertEqual(query?.first { $0.name == "limit" }?.value, "1")
+            XCTAssertEqual(query?.first { $0.name == "order" }?.value, "latest")
+        }
     }
 
     /// 受付の分からない送信しかない session は、Hermes に無くても失われたのではなく、まだ始まっていない。
@@ -1098,6 +1755,11 @@ final class HermesConversationServiceTests: XCTestCase {
     }
 }
 
+private actor TurnFinished {
+    private(set) var value = false
+    func mark() { value = true }
+}
+
 private func collectReplies(_ stream: AsyncThrowingStream<String, Error>) async throws -> [String] {
     var values: [String] = []
     for try await value in stream { values.append(value) }
@@ -1121,4 +1783,23 @@ private final class ConnectionBox: @unchecked Sendable {
     init(_ value: HermesConnection?) { self.value = value }
     func get() -> HermesConnection? { lock.withLock { value } }
     func set(_ newValue: HermesConnection?) { lock.withLock { value = newValue } }
+}
+
+private actor DraftLog {
+    private(set) var drafts: [ReplyDraft] = []
+    func append(_ draft: ReplyDraft) { drafts.append(draft) }
+}
+
+private actor PhotoAdoptionStore: HermesSessionRecordStore {
+    let beforeAdoption = ConversationTestGate()
+    private var record: HermesSessionRecord?
+
+    func load() -> HermesSessionRecord? { record }
+
+    func save(_ next: HermesSessionRecord?) async {
+        if record?.unadoptedPhotoIDs != nil, next?.unadoptedPhotoIDs == nil {
+            await beforeAdoption.wait()
+        }
+        record = next
+    }
 }

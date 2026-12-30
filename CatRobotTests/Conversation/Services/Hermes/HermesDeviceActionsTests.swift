@@ -24,6 +24,23 @@ final class HermesDeviceActionsTests: XCTestCase {
         XCTAssertEqual(look.speech, "")
     }
 
+    /// 届きかけの返事は、行が届ききるまで決めない。marker の途中は何も出さず、検証は parse と同じ。
+    func testStreamedRepliesDecideControlOnlyFromCompleteLines() {
+        for partial in ["", "  ", "C", "CAROT_", "CAROT_ACTIONS", "CAROT_ACTIONS\n", "CAROT_ACTIONS\n{\"look\":tr"] {
+            guard case .undecided = HermesDeviceActions.streamed(partial) else { return XCTFail("decided too early: \(partial)") }
+        }
+        guard case .ordinary("Cは三文字目。") = HermesDeviceActions.streamed("Cは三文字目。") else { return XCTFail("ordinary") }
+        guard case .ordinary = HermesDeviceActions.streamed("CAROT_ACTIONSを知ってる？") else { return XCTFail("not a marker line") }
+        guard case .control(let look, let lookSpeech) = HermesDeviceActions.streamed("CAROT_ACTIONS\n{\"look\":true}"),
+              look.look == true, lookSpeech.isEmpty else { return XCTFail("a decodable line is complete") }
+        guard case .control(let nod, let speech) = HermesDeviceActions.streamed(
+            "CAROT_ACTIONS\n" + #"{"move_head":{"gesture":"nod","intensity":"small"}}"# + "\n うん、"),
+              nod.moveHead?.gesture == "nod", speech == "うん、" else { return XCTFail("speech so far") }
+        for broken in ["CAROT_ACTIONS\n{}\n", "CAROT_ACTIONS\n{\"other\":1}\nこんにちは", "CAROT_ACTIONS\n" + String(repeating: "x", count: 2_049)] {
+            guard case .invalid = HermesDeviceActions.streamed(broken) else { return XCTFail("broken control: \(broken.prefix(40))") }
+        }
+    }
+
     func testHermesActionsUseSameTurnAndReturnOneJPEG() async throws {
         let motion = MotionControllerSpy(), face = FaceExpressionHarness()
         let camera = ImmediateSnapshotCamera()
@@ -39,8 +56,10 @@ final class HermesDeviceActionsTests: XCTestCase {
         """))
         let feedback = try await MotionTurnContext.$current.withValue(turn) { try await tools.perform(plan.actions) }
         XCTAssertEqual(motion.reservations.map(\.turn), [turn])
-        XCTAssertEqual(motion.reservations.first?.request, .init(gesture: .nod, intensity: .small, repeats: 2))
-        XCTAssertNil(face.sut.heldExpression)
+        // Hermes の動作は読み上げを待たずに始める（利用者の決定、2026-11-27）。
+        XCTAssertEqual(motion.reservations.first?.request,
+                       .init(gesture: .nod, intensity: .small, repeats: 2, startsBeforeSpeech: true))
+        XCTAssertEqual(face.sut.heldExpression, .happy)
         face.sut.speechStarted(turn)
         XCTAssertEqual(face.sut.heldExpression, .happy)
         XCTAssertEqual(camera.requests, 1)

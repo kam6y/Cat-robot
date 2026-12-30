@@ -8,6 +8,7 @@ actor FakeHermesServer: HermesTransport {
         case json(Int, String)
         case transportFailure
         case gated(String, Reply)
+        case cancellableReceipt(String, Reply)
         case cooperativelyGated(String)
     }
 
@@ -22,14 +23,54 @@ actor FakeHermesServer: HermesTransport {
     private var blocked: Set<String> = []
     private var gates: [String: CheckedContinuation<Void, Never>] = [:]
 
+    /// run の event stream（GET /v1/runs/{id}/events）の台本。台本の無い run は未対応（nil）として、poll だけで進む。
+    enum EventScript: Sendable {
+        case unavailable
+        case unauthorized
+        case gatedRefusal(String)
+        /// 行を順に渡す。holdOpen なら、渡し終えても読む側が閉じるまで（取消まで）開いたままにする。
+        case lines([String], holdOpen: Bool)
+    }
+    private var eventScripts: [String: EventScript]
+    /// event stream の要求は `requests` に入れない（poll と送信の数・順序の試験を変えないため）。
+    private(set) var eventRequests: [HermesHTTPRequest] = []
+    private(set) var closedEventStreams = 0
     /// polls と stops は run id ごと。最後の 1 件はくり返す。stops の既定は installed Hermes の stopping 応答。
     init(runs: [Reply] = [], polls: [String: [Reply]] = [:], stops: [String: [Reply]] = [:], history: [Reply] = [],
-         capabilities: [Reply] = []) {
+         capabilities: [Reply] = [], events: [String: EventScript] = [:]) {
         runReplies = runs
         pollReplies = polls
         stopReplies = stops
         historyReplies = history
         capabilityReplies = capabilities
+        eventScripts = events
+    }
+
+    /// 台本の行を `stop` が true を返すまで渡す。nil は未対応、true は stop で読み終えた、false は stream が終わった。
+    func readLines(_ request: HermesHTTPRequest, until stop: @Sendable (String) -> Bool) async throws -> Bool? {
+        let parts = request.url.path.split(separator: "/")
+        guard request.method == "GET", parts.count >= 2, parts.last == "events" else { return nil }
+        eventRequests.append(request)
+        switch eventScripts[String(parts[parts.count - 2])] ?? .unavailable {
+        case .unavailable:
+            return nil
+        case let .gatedRefusal(name):
+            await waitAtGate(name)
+            throw HermesClientError.unauthorized
+        case .unauthorized:
+            throw HermesClientError.unauthorized
+        case let .lines(lines, holdOpen):
+            defer { closedEventStreams += 1 }
+            for line in lines where stop(line) { return true }
+            guard holdOpen else { return false }
+            try await Task.sleep(for: .seconds(120))
+            return false
+        }
+    }
+
+    /// 実時間で待つ。2 秒で諦める。
+    func waitForClosedEventStreams(_ count: Int) async {
+        for _ in 0..<400 where closedEventStreams < count { try? await Task.sleep(for: .milliseconds(5)) }
     }
 
     func enqueueHistory(_ reply: Reply) { historyReplies.append(reply) }
@@ -72,6 +113,14 @@ actor FakeHermesServer: HermesTransport {
         case .gated(let name, let next):
             await waitAtGate(name)
             return try await respond(next)
+        case .cancellableReceipt(let name, let accepted):
+            await withTaskCancellationHandler {
+                await waitAtGate(name)
+            } onCancel: {
+                Task { await self.cancelGate(name) }
+            }
+            try Task.checkCancellation()
+            return try await respond(accepted)
         case .cooperativelyGated(let name):
             await withTaskCancellationHandler {
                 await waitAtGate(name)
@@ -173,21 +222,27 @@ actor DeviceActionRecorder {
     private(set) var didCancel = false
     private func recordCancellation() { didCancel = true }
     private(set) var plans: [HermesDeviceActions] = []
+    private(set) var completedExpressions: [String] = []
     private(set) var turns: [MotionTurnID?] = []
     private let feedback: HermesDeviceFeedback
     private let gate: ConversationTestGate?
+    /// 撮影を含む plan だけを止める（撮影が長くかかる場合）。
+    private let lookGate: ConversationTestGate?
 
-    init(_ feedback: HermesDeviceFeedback, gate: ConversationTestGate? = nil) {
+    init(_ feedback: HermesDeviceFeedback, gate: ConversationTestGate? = nil, lookGate: ConversationTestGate? = nil) {
         self.feedback = feedback
         self.gate = gate
+        self.lookGate = lookGate
     }
 
     func perform(_ plan: HermesDeviceActions) async throws -> HermesDeviceFeedback {
         plans.append(plan)
         turns.append(MotionTurnContext.current)
+        if plan.look == true, let lookGate { await lookGate.wait() }
         if let gate {
             await withTaskCancellationHandler { await gate.wait() } onCancel: { Task { await self.recordCancellation() } }
         }
+        if let expression = plan.express?.expression { completedExpressions.append(expression) }
         return feedback
     }
 }

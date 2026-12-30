@@ -50,10 +50,11 @@ enum HermesDeviceResult {
         "\(marker) \(id.uuidString)\n\(header)\n\(cameraMessage)"
     }
 
-    static func isResult(_ text: String) -> Bool {
+    static func id(in text: String) -> UUID? {
         let lines = text.split(maxSplits: 2, omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-        guard lines.count == 3, lines[1] == Substring(header), !lines[2].isEmpty else { return false }
+        guard lines.count == 3, lines[1] == Substring(header), !lines[2].isEmpty else { return nil }
         let fields = lines[0].split(separator: " ", omittingEmptySubsequences: false)
-        return fields.count == 2 && fields[0] == Substring(marker) && UUID(uuidString: String(fields[1])) != nil
+        guard fields.count == 2, fields[0] == Substring(marker) else { return nil }
+        return UUID(uuidString: String(fields[1]))
     }
 }

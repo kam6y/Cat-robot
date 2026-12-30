@@ -2,6 +2,7 @@ import Foundation
 
 /// 通常会話の transport。server trust は標準の OS 検証（hostname・期限・信頼済みの CA）に任せる。
 /// redirect は追わず（3xx はそのまま応答として返す）、本文は 1 MiB まで、cookie・cache を使わず、https 以外は送らない。
+/// run の event stream も同じ session・同じ delegate で読む（`readLines`）。
 class HermesURLSessionTransport: NSObject, HermesTransport, URLSessionTaskDelegate, @unchecked Sendable {
     static let maximumBodyBytes = 1_048_576
 
@@ -16,13 +17,12 @@ class HermesURLSessionTransport: NSObject, HermesTransport, URLSessionTaskDelega
         super.init()
     }
 
-    func send(_ request: HermesHTTPRequest) async throws -> HermesHTTPResponse {
-        guard request.url.scheme?.lowercased() == "https" else { throw HermesClientError.insecureEndpoint }
-        var urlRequest = URLRequest(url: request.url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: request.timeout)
-        urlRequest.httpMethod = request.method
-        for (field, value) in request.headers { urlRequest.setValue(value, forHTTPHeaderField: field) }
-        urlRequest.httpBody = request.body
+    /// event stream の 1 行と、1 本の stream 全体の上限。超えたら読むのをやめて、未対応と同じく poll に任せる。
+    static let maximumEventLineBytes = 262_144
+    static let maximumEventStreamBytes = 4_194_304
 
+    func send(_ request: HermesHTTPRequest) async throws -> HermesHTTPResponse {
+        let urlRequest = try Self.urlRequest(for: request)
         let http: HTTPURLResponse
         var data = Data()
         do {
@@ -52,6 +52,54 @@ class HermesURLSessionTransport: NSObject, HermesTransport, URLSessionTaskDelega
         var headers: [String: String] = [:]
         for (key, value) in http.allHeaderFields { headers[String(describing: key)] = String(describing: value) }
         return HermesHTTPResponse(statusCode: http.statusCode, headers: headers, body: data)
+    }
+
+    /// SSE を 1 行ずつ渡す。trust・redirect・https だけ・cookie と cache を使わないことは `send` と同じ（同じ session と delegate）。
+    func readLines(_ request: HermesHTTPRequest, until stop: @Sendable (String) -> Bool) async throws -> Bool? {
+        let urlRequest = try Self.urlRequest(for: request)
+        do {
+            let (bytes, response) = try await session.bytes(for: urlRequest, delegate: self)
+            let task = bytes.task
+            defer { task.cancel() }
+            return try await withTaskCancellationHandler {
+                guard let http = response as? HTTPURLResponse else { return nil }
+                if http.statusCode == 401 { throw HermesClientError.unauthorized }
+                guard http.statusCode == 200,
+                      http.value(forHTTPHeaderField: "Content-Type")?.lowercased().hasPrefix("text/event-stream") == true else {
+                    return nil
+                }
+                var line = Data()
+                var total = 0
+                for try await byte in bytes {
+                    total += 1
+                    guard total <= Self.maximumEventStreamBytes else { return nil }
+                    guard byte == UInt8(ascii: "\n") else {
+                        guard line.count < Self.maximumEventLineBytes else { return nil }
+                        line.append(byte)
+                        continue
+                    }
+                    if line.last == UInt8(ascii: "\r") { line.removeLast() }
+                    if stop(String(decoding: line, as: UTF8.self)) { return true }
+                    line.removeAll(keepingCapacity: true)
+                }
+                return false
+            } onCancel: {
+                task.cancel()
+            }
+        } catch let error as HermesClientError {
+            throw error
+        } catch {
+            throw HermesClientError.transport(Self.describe(error))
+        }
+    }
+
+    private static func urlRequest(for request: HermesHTTPRequest) throws -> URLRequest {
+        guard request.url.scheme?.lowercased() == "https" else { throw HermesClientError.insecureEndpoint }
+        var urlRequest = URLRequest(url: request.url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: request.timeout)
+        urlRequest.httpMethod = request.method
+        for (field, value) in request.headers { urlRequest.setValue(value, forHTTPHeaderField: field) }
+        urlRequest.httpBody = request.body
+        return urlRequest
     }
 
     /// URL・本文・鍵を含めない短い説明。
