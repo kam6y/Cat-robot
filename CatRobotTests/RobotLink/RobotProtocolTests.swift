@@ -37,6 +37,14 @@ final class RobotProtocolTests: XCTestCase {
         }
     }
 
+    func testVolumeCommand() throws {
+        XCTAssertEqual(try RobotProtocol.encode(.volume(.up)), Data([0x0B, 1]))
+        XCTAssertEqual(try RobotProtocol.encode(.volume(.down)), Data([0x0B, 2]))
+        XCTAssertEqual(RobotStatusFlags.volumeReady.rawValue, 0x0800)
+        let info = try RobotProtocol.decodeInfo(Data([1, 0, 4, 0, 1, 6, 0, 0]))
+        XCTAssertNotEqual(info.capabilities & RobotInfo.volumeCapability, 0)
+    }
+
     func testInvalidCommandCannotBeSent() {
         let commands: [RobotCommand] = [
             .gestureAt(id: 0, ampDeci: 1, repeats: 1, speed: 100, yawDeci: 0, pitchDeci: 0),

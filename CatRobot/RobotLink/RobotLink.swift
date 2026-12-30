@@ -3,6 +3,13 @@ import OSLog
 
 @MainActor
 final class RobotLink: RobotLinkControlling {
+    // Cancellation can run off the main actor. The BLE queue may drain before its cleanup task runs.
+    private final class WriteCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.withLock { cancelled = true } }
+        var isCancelled: Bool { lock.withLock { cancelled } }
+    }
     private enum Preparation { case none, gatt, info, encryptedStatus, notify, calibration, limits, ready }
     private struct QueuedCommand {
         let id: UUID
@@ -13,6 +20,7 @@ final class RobotLink: RobotLinkControlling {
         let expiresAt: TimeInterval
         let continuation: CheckedContinuation<Void, Error>?
         var replacingAutomaticToken: UUID? = nil
+        var isCurrent: (@MainActor () -> Bool)? = nil
     }
     private struct PendingRead {
         let id: UUID
@@ -177,6 +185,12 @@ final class RobotLink: RobotLinkControlling {
         try await enqueue(command, priority: priority, token: token, expiresAt: expiresAt)
     }
 
+    func sendVolume(_ key: VolumeKey, token: UUID, expiresAt: TimeInterval,
+                    isCurrent: @escaping @MainActor () -> Bool) async throws {
+        try await enqueue(.volume(key), priority: .volume, token: token, expiresAt: expiresAt,
+                          isCurrent: isCurrent)
+    }
+
     func settleAutomaticMotion(replacing owner: UUID, token: UUID, expiresAt: TimeInterval) async throws {
         guard let status = snapshot.status else { throw RobotLinkFailure.notReady }
         try await enqueue(.move(yawDeci: status.yawDeci, pitchDeci: status.pitchDeci, speed: 10),
@@ -185,22 +199,26 @@ final class RobotLink: RobotLinkControlling {
     }
 
     private func enqueue(_ command: RobotCommand, priority: RobotCommandPriority, token: UUID,
-                         expiresAt: TimeInterval, replacingAutomaticToken: UUID? = nil) async throws {
+                         expiresAt: TimeInterval, replacingAutomaticToken: UUID? = nil,
+                         isCurrent: (@MainActor () -> Bool)? = nil) async throws {
         guard !Task.isCancelled, !invalidTokens.contains(token) else { throw RobotLinkFailure.cancelled }
         guard expiresAt > clock.now else { throw RobotLinkFailure.expired }
         guard canSend(command, priority: priority, replacingAutomaticToken: replacingAutomaticToken) else { throw RobotLinkFailure.notReady }
         let data = try RobotProtocol.encode(command)
         let id = UUID()
         let deadline = priority.isMotionLane ? min(expiresAt, clock.now + 0.3) : expiresAt
+        let cancellation = WriteCancellation()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 replaceQueued(command)
                 commands.append(QueuedCommand(id: id, command: command, data: data, priority: priority,
                                                token: token, expiresAt: deadline, continuation: continuation,
-                                               replacingAutomaticToken: replacingAutomaticToken))
+                                               replacingAutomaticToken: replacingAutomaticToken,
+                                               isCurrent: { !cancellation.isCancelled && isCurrent?() != false }))
                 drainCommands()
             }
         } onCancel: {
+            cancellation.cancel()
             Task { @MainActor [weak self] in
                 self?.removeCommands(where: { $0.id == id }, error: .cancelled)
             }
@@ -480,7 +498,7 @@ final class RobotLink: RobotLinkControlling {
         recovery = Recovery(startedAt: clock.now, seq: seq)
         snapshot.automaticWrite = nil
         automaticMotionBlockedUntilRest = true
-        removeCommands(where: { $0.priority.isMotionLane }, error: .notReady)
+        removeCommands(where: { $0.priority.isMotionLane || $0.priority == .volume }, error: .notReady)
         enqueuePing(seq: seq)
         nextPingAt = clock.now + 1
         let expectedAttempt = attempt
@@ -516,6 +534,11 @@ final class RobotLink: RobotLinkControlling {
         guard attempt != nil, !closing, encryptedStatusReceived else { return false }
         if case .stop = command, priority == .manualStop { return true }
         if case .ping = command, priority == .heartbeat { return preparation == .ready }
+        // The volume key never moves the neck, so neck state and motion ownership do not apply.
+        if case .volume = command {
+            return priority == .volume && applicationActive && recovery == nil
+                && snapshot.isVolumeReady(at: clock.now)
+        }
         if priority == .automaticSettlement {
             guard replacingAutomaticToken != nil,
                   snapshot.automaticWrite?.token == replacingAutomaticToken,
@@ -583,6 +606,7 @@ final class RobotLink: RobotLinkControlling {
         case .saveCalibration: 6
         case .setLimits: 7
         case .torque: 8
+        case .volume: 9
         }
     }
 
@@ -603,7 +627,7 @@ final class RobotLink: RobotLinkControlling {
         while transport.canSendWriteWithoutResponse, !commands.isEmpty {
             let index = commands.indices.min { commands[$0].priority < commands[$1].priority }!
             let command = commands.remove(at: index)
-            guard !invalidTokens.contains(command.token) else {
+            guard !invalidTokens.contains(command.token), command.isCurrent?() != false else {
                 command.continuation?.resume(throwing: RobotLinkFailure.cancelled)
                 continue
             }

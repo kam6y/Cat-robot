@@ -652,6 +652,155 @@ final class RobotLinkTests: XCTestCase {
         XCTAssertFalse(h.transport.commands.contains(.torque(false)))
     }
 
+    func testVolumeRequiresCurrentReadyConnection() async throws {
+        let ready = robotStatus(flags: [.link, .volumeReady])
+        for (status, capabilities) in [(ready, UInt8(2)), (robotStatus(), UInt8(6))] {
+            let h = RobotLinkHarness()
+            await h.connectReady(status: status, capabilities: capabilities)
+            XCTAssertFalse(h.link.snapshot.isVolumeReady(at: h.clock.now))
+            await assertFailure(.notReady) { try await self.send(.volume(.up), h: h, priority: .volume) }
+            XCTAssertTrue(h.transport.writtenData.isEmpty)
+        }
+
+        let h = RobotLinkHarness()
+        await h.beginGatt()
+        await assertFailure(.notReady) { try await self.send(.volume(.up), h: h, priority: .volume) }
+        await h.finishPreparation(status: ready, capabilities: 6)
+        XCTAssertTrue(h.link.snapshot.isVolumeReady(at: h.clock.now))
+        try await send(.volume(.down), h: h, priority: .volume)
+        XCTAssertEqual(h.transport.commands, [.volume(.down)])
+        await assertFailure(.notReady) { try await self.send(.volume(.up), h: h, priority: .motion) }
+        h.link.setApplicationActive(false)
+        await assertFailure(.notReady) { try await self.send(.volume(.up), h: h, priority: .volume) }
+        h.link.setApplicationActive(true)
+        XCTAssertFalse(h.link.snapshot.isVolumeReady(at: h.clock.now + 1))
+        await h.clock.advance(by: 1)
+        await assertFailure(.notReady) { try await self.send(.volume(.up), h: h, priority: .volume) }
+        XCTAssertFalse(h.transport.commands.contains(.volume(.up)))
+    }
+
+    func testVolumeIgnoresNeckStateAndKeepsTrackingOwnership() async throws {
+        for state in [RobotFirmwareState.boot, .bootCenter, .returning, .relaxWait] {
+            let h = RobotLinkHarness()
+            await h.connectReady(status: robotStatus(state: state, flags: [.link, .returning, .volumeReady]),
+                                 capabilities: 6)
+            XCTAssertFalse(h.link.snapshot.motionAvailable, "\(state)")
+            try await send(.volume(.up), h: h, priority: .volume)
+            XCTAssertEqual(h.transport.commands, [.volume(.up)], "\(state)")
+        }
+
+        let h = RobotLinkHarness()
+        await h.connectReady(status: robotStatus(flags: [.link, .volumeReady]), capabilities: 6)
+        try await send(.move(yawDeci: 100, pitchDeci: 0, speed: 20), h: h, priority: .tracking)
+        let owner = h.link.snapshot.automaticWrite
+        XCTAssertNotNil(owner)
+        h.receiveStatus(robotStatus(state: .active, flags: [.link, .moving, .gesture, .volumeReady]))
+        await h.drain()
+        try await send(.volume(.down), h: h, priority: .volume)
+        XCTAssertEqual(h.link.snapshot.automaticWrite, owner)
+    }
+
+    func testQueuedVolumeFollowsStopAndPingAndKeepsOnlyTheLatestKey() async throws {
+        let h = RobotLinkHarness()
+        let ready = robotStatus(flags: [.link, .volumeReady])
+        await h.connectReady(status: ready, capabilities: 6)
+        await h.clock.advance(by: 0.9)
+        h.receiveStatus(ready)
+        await h.drain()
+        h.transport.canSendWriteWithoutResponse = false
+        let moveCommand = RobotCommand.move(yawDeci: 10, pitchDeci: 0, speed: 100)
+        let move = Task { try await self.send(moveCommand, h: h) }
+        let replaced = Task { try await self.send(.volume(.up), h: h, priority: .volume) }
+        await h.drain()
+        let volume = Task { try await self.send(.volume(.down), h: h, priority: .volume) }
+        await h.drain()
+        await h.clock.advance(by: 0.1)
+        let stop = Task { try await self.send(.stop, h: h, priority: .manualStop) }
+        await h.drain()
+        h.transport.canSendWriteWithoutResponse = true
+        h.transport.emit(.readyToWrite(attempt: h.attempt))
+        await h.drain()
+        await assertTaskFailure(replaced, .cancelled)
+        try await stop.value
+        try await volume.value
+        try await move.value
+        XCTAssertEqual(h.transport.commands, [.stop, .ping(seq: 1), .volume(.down), moveCommand])
+    }
+
+    func testQueuedVolumeIsDroppedWhenItsConditionNoLongerHolds() async throws {
+        let h = RobotLinkHarness()
+        await h.connectReady(status: robotStatus(flags: [.link, .volumeReady]), capabilities: 6)
+        var isCurrent = false
+        func press(_ key: VolumeKey) async throws {
+            try await h.link.sendVolume(key, token: UUID(), expiresAt: h.clock.now + 0.5) { isCurrent }
+        }
+        await assertFailure(.cancelled) { try await press(.up) }
+        isCurrent = true
+        try await press(.down)
+        XCTAssertEqual(h.transport.commands, [.volume(.down)])
+
+        h.transport.canSendWriteWithoutResponse = false
+        let waiting = Task { try await press(.up) }
+        await h.drain()
+        isCurrent = false
+        h.transport.canSendWriteWithoutResponse = true
+        h.transport.emit(.readyToWrite(attempt: h.attempt))
+        await h.drain()
+        await assertTaskFailure(waiting, .cancelled)
+        XCTAssertEqual(h.transport.commands, [.volume(.down)])
+    }
+
+    func testStatusRecoveryDiscardsQueuedVolumeWithoutWaitingForCapacity() async {
+        let h = RobotLinkHarness()
+        await h.connectReady(status: robotStatus(flags: [.link, .volumeReady]), capabilities: 6)
+        h.transport.canSendWriteWithoutResponse = false
+        var failure: RobotLinkFailure?
+        let waiting = Task {
+            do { try await self.send(.volume(.up), h: h, priority: .volume, lifetime: 5) }
+            catch { failure = error as? RobotLinkFailure }
+        }
+        await h.drain()
+        XCTAssertNil(failure)
+        await h.clock.advance(by: 1)
+        XCTAssertEqual(failure, .notReady)
+        waiting.cancel()
+        await waiting.value
+        XCTAssertTrue(h.transport.writtenData.isEmpty)
+    }
+
+    func testQueuedVolumeIsNotSentAfterReadinessOrConnectionIsLost() async throws {
+        let ready = robotStatus(flags: [.link, .volumeReady])
+        let unready = RobotLinkHarness()
+        await unready.connectReady(status: ready, capabilities: 6)
+        unready.transport.canSendWriteWithoutResponse = false
+        let blocked = Task { try await self.send(.volume(.up), h: unready, priority: .volume) }
+        await unready.drain()
+        unready.receiveStatus(robotStatus())
+        await unready.drain()
+        unready.transport.canSendWriteWithoutResponse = true
+        unready.transport.emit(.readyToWrite(attempt: unready.attempt))
+        await unready.drain()
+        await assertTaskFailure(blocked, .notReady)
+        XCTAssertTrue(unready.transport.writtenData.isEmpty)
+
+        let h = RobotLinkHarness()
+        await h.connectReady(status: ready, capabilities: 6)
+        h.transport.canSendWriteWithoutResponse = false
+        let pending = Task { try await self.send(.volume(.up), h: h, priority: .volume, lifetime: 5) }
+        await h.drain()
+        h.transport.emit(.disconnected(attempt: h.attempt, reason: .disconnected))
+        await h.drain()
+        await assertTaskFailure(pending, .disconnected)
+        h.transport.canSendWriteWithoutResponse = true
+        await h.clock.advance(by: 2)
+        h.transport.emit(.gattReady(attempt: h.attempt))
+        await h.drain()
+        await h.finishPreparation(status: ready, capabilities: 6)
+        XCTAssertEqual(h.transport.attempts.count, 2)
+        XCTAssertTrue(h.link.snapshot.isVolumeReady(at: h.clock.now))
+        XCTAssertFalse(h.transport.commands.contains(.volume(.up)))
+    }
+
     private func send(_ command: RobotCommand, h: RobotLinkHarness,
                       priority: RobotCommandPriority = .motion, token: UUID = UUID(),
                       lifetime: TimeInterval = 0.3) async throws {

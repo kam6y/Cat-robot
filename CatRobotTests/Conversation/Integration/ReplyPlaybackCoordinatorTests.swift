@@ -3,6 +3,25 @@ import XCTest
 
 @MainActor
 final class ReplyPlaybackCoordinatorTests: XCTestCase {
+    func testVoiceFlagBelongsOnlyToTheCurrentReply() async throws {
+        let control = "CAROT_ACTIONS\n" + #"{"volume":{"percent":50}}"# + "\nこれくらいでどうかな？"
+        let server = FakeHermesServer(runs: [hermesAccepted("a"), hermesAccepted("b")],
+            polls: ["a": [hermesRun("a", "completed", output: control)],
+                    "b": [hermesRun("b", "completed", output: control)]])
+        let device = DeviceActionRecorder(.init(volume: .changed))
+        let service = HermesConversationService(connection: {
+            HermesConnection(endpoint: URL(string: "https://hermes.test/")!, credential: .init(apiKey: "fake"))
+        }, transport: server, records: InMemoryHermesSessionRecordStore(), clock: SteppingHermesClock(),
+           deviceActions: device.perform)
+        let speaker = FakeSpeechSpeaker(automaticallyFinishes: true, prepareError: nil, speakError: nil, log: .init())
+        let playback = ReplyPlaybackCoordinator(reply: service, speaker: speaker)
+        let voice = try await playback.run(prompt: "50%にして", trace: nil, isVoice: true) { _ in }
+        let typed = try await playback.run(prompt: "50%にして", trace: nil) { _ in }
+        let actions = await device.plans
+        XCTAssertEqual(voice, "これくらいでどうかな？")
+        XCTAssertTrue(typed.contains("声で"))
+        XCTAssertEqual(actions.compactMap(\.volume), [.percent(50)])
+    }
     func testSpeaksBeforeGenerationEndsAndCaptionsKeepUpdating() async throws {
         for speechFinishesFirst in [true, false] {
             let reply = ControlledReply()

@@ -1,5 +1,9 @@
 import Foundation
 
+enum ReplyInputContext {
+    @TaskLocal static var isVoice = false
+}
+
 enum ReplyPlaybackUpdate: Sendable {
     case caption(String)
     case speechStarted(ReplySpeechPart, ReplySpeechStartSource)
@@ -24,7 +28,7 @@ final class ReplyPlaybackCoordinator {
         self.prepareFirstSentence = prepareFirstSentence
     }
 
-    func run(prompt: String, trace: ReplyTrace?,
+    func run(prompt: String, trace: ReplyTrace?, isVoice: Bool = false,
              onUpdate: @escaping @MainActor @Sendable (ReplyPlaybackUpdate) -> Void) async throws -> String {
         guard active == nil else { throw ConversationServiceError.modelBusy }
         guard !Task.isCancelled else {
@@ -46,8 +50,10 @@ final class ReplyPlaybackCoordinator {
                 }
                 do {
                     let result = try await ReplyTraceContext.$current.withValue(trace) {
-                        try await SentenceReplyPlayback(reply: self.reply, speaker: self.speaker, prepareFirstSentence: self.prepareFirstSentence)
-                            .run(prompt: prompt, trace: trace, onUpdate: update)
+                        try await ReplyInputContext.$isVoice.withValue(isVoice) {
+                            try await SentenceReplyPlayback(reply: self.reply, speaker: self.speaker, prepareFirstSentence: self.prepareFirstSentence)
+                                .run(prompt: prompt, trace: trace, onUpdate: update)
+                        }
                     }
                     self.motion.speechFinished(motionTurn)
                     return result

@@ -101,7 +101,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         let turn = try await beginTurn(utterance)
         let (stream, continuation) = AsyncThrowingStream<String, Error>.makeStream()
         continuation.onTermination = stopOnCancel(turn.operation)
-        launch(turn, into: HermesReplySink(provisional: nil, confirmed: { continuation.yield($0) },
+        launch(turn, into: HermesReplySink(provisional: nil, confirmed: { text, _ in continuation.yield(text) },
                                            finish: { continuation.finish(throwing: $0) }))
         return stream
     }
@@ -113,7 +113,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         let (stream, continuation) = AsyncThrowingStream<ReplyDraft, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
         continuation.onTermination = stopOnCancel(turn.operation)
         launch(turn, into: HermesReplySink(provisional: { continuation.yield(.provisional(segment: $0, text: $1)) },
-                                           confirmed: { continuation.yield(.confirmed($0)) },
+                                           confirmed: { continuation.yield($1 ? .replacement($0) : .confirmed($0)) },
                                            finish: { continuation.finish(throwing: $0) }))
         return stream
     }
@@ -196,18 +196,22 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         }
         do {
             try await cleanUpRuns(for: operation, startingAt: start)
+            let persona = operation.isVoice ? HermesConversationInstructions.voiceDevicePersona
+                                            : HermesConversationInstructions.devicePersona
             let input = HermesTurnLeg(input: prompt, image: nil, key: key,
-                                      instructions: deviceActions == nil ? HermesConversationInstructions.persona
-                                                                         : HermesConversationInstructions.devicePersona)
+                                      instructions: deviceActions == nil ? HermesConversationInstructions.persona : persona)
             var output = try await submitAndAwait(input, for: operation, startingAt: start, drafts: drafts, controls: true)
             var adoptedPhoto = false
+            var replacesDrafts = false
             if let control = try HermesDeviceActions.parse(output) {
                 guard let deviceActions else { throw ConversationServiceError.modelGenerationFailed }
                 // A photo answer the confirmed directive does not keep is no longer heard.
                 if control.actions.look != true { drafts.close() }
                 // Only the parts the streamed directives did not already run are run now (per part: look, neck, face).
                 let done = try await early.finish(keeping: control.actions)
-                let rest = control.actions.subtracting(done)
+                let pending = control.actions.subtracting(done)
+                replacesDrafts = pending.volume != nil && drafts.hasEmitted
+                let rest = pending.withoutVolume
                 if control.actions.look == true {
                     var feedback: HermesDeviceFeedback?
                     if !rest.isEmpty { feedback = try await performDevice(rest, perform: deviceActions, for: operation, startingAt: start) }
@@ -220,8 +224,16 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                     }
                     guard try HermesDeviceActions.parse(output) == nil else { throw ConversationServiceError.modelGenerationFailed }
                 } else {
-                    if !rest.isEmpty { _ = try await performDevice(rest, perform: deviceActions, for: operation, startingAt: start) }
-                    output = control.speech
+                    // Only the confirmed first run can change the volume. A camera run or an
+                    // already-emitted draft may have spoken before we could check the result.
+                    let allowed = operation.isVoice && !drafts.hasEmitted && done?.look != true
+                    let apply = allowed && pending.volume != .invalid ? pending : rest
+                    var feedback: HermesDeviceFeedback?
+                    if !apply.isEmpty {
+                        feedback = try await performDevice(apply, perform: deviceActions, for: operation, startingAt: start)
+                    }
+                    output = Self.speechAfterVolume(control.speech, request: pending.volume, result: feedback?.volume,
+                                                    isVoice: operation.isVoice, allowed: allowed)
                 }
             } else {
                 // Streamed directives the confirmed reply does not keep are not continued (what already moved stays).
@@ -238,7 +250,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                 await enqueueSave(selected).value
                 guard isCurrent(operation.selection), operation.claimAdoption() else { throw ConversationServiceError.cancelled }
             }
-            sink.confirmed(Self.speechPrefix(output))
+            sink.confirmed(Self.speechPrefix(output), replacesDrafts)
             setState(.ready)
             sink.finish(nil)
         } catch {
@@ -422,6 +434,22 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             try await wake.pause(for: timing.pollInterval, clock: clock)
         }
         throw ConversationServiceError.replyTimedOut
+    }
+
+    /// 音量を変えたと確認できるまでは、成功を前提にした返事を読まない。
+    private static func speechAfterVolume(_ speech: String, request: VolumeRequest?, result: VolumeResult?,
+                                          isVoice: Bool, allowed: Bool) -> String {
+        guard let request else { return speech }
+        guard isVoice else { return "音量を変えるときは、声で頼んでね。" }
+        guard request != .invalid else { return "音量をどう変えるか、もう一度教えてくれる？" }
+        guard allowed else { return "音量はそのままだよ。もう一度頼んでくれる？" }
+        switch result {
+        case .changed: return speech
+        case .atLimit: return "もうこれ以上は変えられない音量だよ。"
+        case .alreadyNear: return "もうそのくらいの音量だよ。"
+        case .unavailable: return "音量リモコンがまだ使えないみたい。"
+        case .unconfirmed, nil: return "音量が変わったか確認できなかったよ。"
+        }
     }
 
     /// 返事が頼んだ動作を、そのターンのうちに 1 回だけ実行する。古いターン・取消・期限切れなら何も動かさない。
@@ -1099,7 +1127,7 @@ private struct HermesTurnStart {
 /// 1 ターンの返事の出口。provisional は確定前の本文（区切りの番号と累積。nil なら出さない）、confirmed は確定した返事。
 private struct HermesReplySink: Sendable {
     let provisional: (@Sendable (Int, String) -> Void)?
-    let confirmed: @Sendable (String) -> Void
+    let confirmed: @Sendable (String, Bool) -> Void
     let finish: @Sendable (Error?) -> Void
 }
 
@@ -1128,6 +1156,8 @@ private final class HermesProvisionalSpeech: @unchecked Sendable {
     private var closed = false
     private var segment = 0
     private var emitted: String?
+    private var emittedAny = false
+    var hasEmitted: Bool { lock.withLock { emittedAny } }
 
     init(emit: (@Sendable (Int, String) -> Void)?, speaksControl: Bool) {
         self.emit = emit
@@ -1187,7 +1217,7 @@ private final class HermesProvisionalSpeech: @unchecked Sendable {
                         directive = (control, actions)
                     }
                     // A control in a leg that cannot ask for one (the photo answer) is rejected by the final parse too.
-                    guard controls, speaksControl, actions.look != true else { return (nil, directive) }
+                    guard controls, speaksControl, actions.look != true, actions.volume == nil else { return (nil, directive) }
                     speech = said
                 case .undecided, .invalid:
                     return (nil, nil)
@@ -1196,6 +1226,7 @@ private final class HermesProvisionalSpeech: @unchecked Sendable {
                     return (nil, directive)
                 }
                 emitted = speech
+                emittedAny = true
                 return ((segment, speech), directive)
             }
         }
@@ -1226,7 +1257,7 @@ private final class HermesEarlyDevice: @unchecked Sendable {
                device: @escaping @Sendable (HermesDeviceActions) async throws -> HermesDeviceFeedback,
                photo answer: @escaping @Sendable (HermesDeviceFeedback) async throws -> String) {
         lock.withLock {
-            let rest = actions.subtracting(dispatched)
+            let rest = actions.withoutVolume.subtracting(dispatched)
             guard !closed, !rest.isEmpty else { return }
             dispatched = HermesDeviceActions(look: rest.look ?? dispatched?.look, moveHead: rest.moveHead ?? dispatched?.moveHead,
                                              express: rest.express ?? dispatched?.express)
@@ -1319,6 +1350,7 @@ private struct HermesRecordSelection: Sendable {
 /// are lock protected.
 /// Adoption has one atomic decision before touching the stream (no stream callback runs under the lock).
 private final class HermesReplyOperation: @unchecked Sendable {
+    let isVoice = ReplyInputContext.isVoice
     let client: HermesRunClient
     let connection: HermesConnection
     let selection: HermesRecordSelection

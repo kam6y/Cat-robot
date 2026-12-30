@@ -82,7 +82,7 @@ struct RobotLinkSnapshot: Equatable, Sendable {
 }
 
 enum RobotCommandPriority: Int, Comparable, Sendable {
-    case manualStop, heartbeat, calibration, toolMotion, automaticSettlement, motion, tracking, idleMotion, idlePowerOff
+    case manualStop, heartbeat, volume, calibration, toolMotion, automaticSettlement, motion, tracking, idleMotion, idlePowerOff
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 
     /// Short-lived motion writes: capped to 0.3 s in the queue and discarded when a STATUS
@@ -91,7 +91,7 @@ enum RobotCommandPriority: Int, Comparable, Sendable {
     var isMotionLane: Bool {
         switch self {
         case .toolMotion, .automaticSettlement, .motion, .tracking, .idleMotion, .idlePowerOff: true
-        case .manualStop, .heartbeat, .calibration: false
+        case .manualStop, .heartbeat, .volume, .calibration: false
         }
     }
 }
@@ -104,8 +104,18 @@ extension RobotLinkSnapshot {
     /// Connected, motion admitted by the link, bound to a connection, with a fresh STATUS.
     /// Motion's resynchronization gate is a separate coordinator-local condition.
     func isMotionReady(at now: TimeInterval) -> Bool {
-        state == .connected && motionAvailable && connectionID != nil
-            && statusReceivedAt.map { now - $0 < Self.statusFreshness - 0.000_001 } == true
+        state == .connected && motionAvailable && connectionID != nil && hasFreshStatus(at: now)
+    }
+
+    /// The robot reports that its paired volume key can be pressed. Independent of neck motion.
+    func isVolumeReady(at now: TimeInterval) -> Bool {
+        state == .connected && connectionID != nil && hasFreshStatus(at: now)
+            && info.map { $0.capabilities & RobotInfo.volumeCapability != 0 } == true
+            && status?.flags.contains(.volumeReady) == true
+    }
+
+    private func hasFreshStatus(at now: TimeInterval) -> Bool {
+        statusReceivedAt.map { now - $0 < Self.statusFreshness - 0.000_001 } == true
     }
 }
 
@@ -121,8 +131,21 @@ protocol RobotLinkControlling: AnyObject {
     func disconnectByUser()
     func send(_ command: RobotCommand, priority: RobotCommandPriority,
               token: UUID, expiresAt: TimeInterval) async throws
+    /// One volume key press. `isCurrent` is checked at the BLE write boundary, so a press that
+    /// waited for BLE capacity is dropped if the volume or the turn has changed meanwhile.
+    func sendVolume(_ key: VolumeKey, token: UUID, expiresAt: TimeInterval,
+                    isCurrent: @escaping @MainActor () -> Bool) async throws
     /// A single current-pose MOVE tied to the last written automatic owner, also allowed while inactive.
     func settleAutomaticMotion(replacing owner: UUID, token: UUID, expiresAt: TimeInterval) async throws
     func invalidate(_ token: UUID)
     func read(_ characteristic: RobotCharacteristic) async throws -> Data
+}
+
+extension RobotLinkControlling {
+    /// For links without a write queue: the check and the write happen together.
+    func sendVolume(_ key: VolumeKey, token: UUID, expiresAt: TimeInterval,
+                    isCurrent: @escaping @MainActor () -> Bool) async throws {
+        guard isCurrent() else { throw RobotLinkFailure.cancelled }
+        try await send(.volume(key), priority: .volume, token: token, expiresAt: expiresAt)
+    }
 }

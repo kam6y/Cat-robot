@@ -232,6 +232,48 @@ final class HermesConversationLiveTests: XCTestCase {
         }
     }
 
+    /// Use only fixed test inputs and a separate session. Record actions without sending them to the robot.
+    func testSavedConnectionVolumeInstructions() async throws {
+#if targetEnvironment(simulator)
+        throw XCTSkip("Requires a configured iPhone")
+#else
+        let env = ProcessInfo.processInfo.environment
+        guard env["HERMES_CONVERSATION_LIVE"] == "1", env["CAROT_VOLUME_INTENT"] == "1" else {
+            throw XCTSkip("Opt in to the volume intent test")
+        }
+        let settings = HermesConnectionSettings()
+        let saved = await settings.connection()
+        let connection = try XCTUnwrap(saved, "Hermes is not configured")
+        let options = settings.models.options(for: connection.origin)
+        let device = DeviceActionRecorder(.init(volume: .changed))
+        let service = HermesConversationService(connection: { connection }, runOptions: { _ in options },
+            transport: settings.transport, records: InMemoryHermesSessionRecordStore(), deviceActions: device.perform)
+        let cases: [(String, VolumeRequest?)] = [
+            ("声をもう少し大きくして", .steps(1)), ("もう少し下げて", .steps(-1)),
+            ("ボリュームを3段階下げて", .steps(-3)), ("音量を50%にして", .percent(50)),
+            ("音量を10%上げて", .points(10)), ("音量を上げないで", nil),
+            ("テレビの音量を上げて", nil), ("「音量を上げて」って英語で何？", nil),
+            ("うるさい", nil), ("音量を30段階上げて", nil), ("音量を最大にして", .percent(100))
+        ]
+        for (index, item) in cases.enumerated() {
+            let offset = await device.plans.count
+            let drafts = try await ReplyInputContext.$isVoice.withValue(true) {
+                try await service.streamReplyDrafts(to: item.0)
+            }
+            var final = ""
+            for try await draft in try XCTUnwrap(drafts) {
+                if case .confirmed(let text) = draft { final = text }
+            }
+            let requests = await device.plans.dropFirst(offset).compactMap(\.volume)
+            print("CAROT_HERMES case=\(index) actions=\(requests) words=\(final.count)")
+            XCTAssertEqual(requests, item.1.map { [$0] } ?? [], "case \(index)")
+            XCTAssertFalse(final.isEmpty)
+            XCTAssertNotEqual(final, "音量をどう変えるか、もう一度教えてくれる？")
+            XCTAssertNotEqual(final, "音量はそのままだよ。もう一度頼んでくれる？")
+        }
+#endif
+    }
+
     /// A fixed request checks the gesture instructions against the saved model without moving hardware.
     func testSavedConnectionGestureInstructions() async throws {
         let env = ProcessInfo.processInfo.environment

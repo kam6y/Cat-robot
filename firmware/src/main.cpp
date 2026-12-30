@@ -91,7 +91,9 @@ void loop() {
         // iteration で受けた入力の時刻より遅れて経過時間が負になる
         const Outputs outputs = supervisor->tick(now);
         servoDriver->apply(outputs);
-        const Status status = supervisor->status();
+        ble.tickVolume(now);
+        Status status = supervisor->status();
+        if (ble.volumeReady()) status.flags |= StatusFlags::VolumeReady;
         console->onTick(status, now);
         ble.setCharacteristicValues(status, supervisor->calibration(), supervisor->limits());
         // seq・フラグ・状態・save_seq が変わったら次の tick で即時通知、それ以外は 200 ms ごと

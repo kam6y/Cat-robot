@@ -30,7 +30,9 @@ struct ConversationComposition {
         let expressions = FaceExpressionCoordinator(clock: clock)
         let camera = ConversationCamera(source: faceCaptureSource ?? AppleFaceCaptureSource(clock: clock), clock: clock)
         let look = LookCoordinator(camera: camera, clock: clock)
-        let replyTurnObserver = ReplyTurnMulticaster([motion, expressions, look])
+        let audioSession = AppleAudioSessionController()
+        let volume = VolumeController(link: robotLink, audio: audioSession, clock: clock)
+        let replyTurnObserver = ReplyTurnMulticaster([motion, expressions, look, volume])
         let faceTracking = FaceTrackingCoordinator(source: camera,
             link: robotLink, clock: clock, preferences: preferences, motion: motion)
         let robotSettings = RobotSettingsModel(link: robotLink, preferences: preferences, clock: clock,
@@ -40,7 +42,9 @@ struct ConversationComposition {
                                                })
         // 接続先とキー、モデルと effort はターンごとに設定から読む（保存した次のターンから効く）。
         // Hermes の返事が頼んだ首・表情・カメラは、その返事のターンの中で端末が実行する。
-        let deviceTools = RobotConversationToolProvider(motion: motion, expressions: expressions, look: look)
+        // 音量は、会話で使う音声セッションの値を見ながら、ロボットの音量キーで変える。
+        let deviceTools = RobotConversationToolProvider(
+            motion: motion, expressions: expressions, look: look, volume: volume)
         let hermes = HermesConversationService(connection: { await connectionSettings.connection() },
                                                runOptions: { await connectionSettings.models.options(for: $0) },
                                                transport: connectionSettings.transport, records: sessionRecords,
@@ -58,7 +62,7 @@ struct ConversationComposition {
             recognizer: concreteRecognizer,
             reply: reply,
             speaker: speaker,
-            audioSession: AppleAudioSessionController(),
+            audioSession: audioSession,
             latency: ConversationLatencyTracker.live(),
             replyTraceSink: OSReplyTraceSink(),
             motion: motion,

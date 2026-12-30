@@ -984,7 +984,7 @@ final class ConversationViewModel {
         transition(to: .thinking)
         playbackMouthSequence = SpeechMouthPoseSequence()
         do {
-            _ = try await replyPlayback.run(prompt: utterance, trace: trace) { [weak self] update in
+            _ = try await replyPlayback.run(prompt: utterance, trace: trace, isVoice: true) { [weak self] update in
                 guard let self, self.isCurrent(generation, turnID: turnID), !Task.isCancelled else { return }
                 self.applyPlaybackUpdate(update)
                 switch update {

@@ -16,6 +16,8 @@ extension ModelAvailabilityChecking {
 enum ReplyDraft: Sendable, Equatable {
     case provisional(segment: Int, text: String)
     case confirmed(String)
+    /// The final answer replaces all provisional sentences that have not started playing.
+    case replacement(String)
 }
 
 protocol ReplyGenerating: Sendable {

@@ -154,6 +154,16 @@ void test_actions() {
     assertError(parse("GAIN x y"), "BAD_ARGS");
 }
 
+void test_volume_hex() {
+    const auto up = parse("HEX 0B 01");
+    assertCommand(up, CommandType::Volume);
+    TEST_ASSERT_EQUAL_UINT8(1, up.command.volume);
+    const auto down = parse("HEX 0B 02");
+    assertCommand(down, CommandType::Volume);
+    TEST_ASSERT_EQUAL_UINT8(2, down.command.volume);
+    assertError(parse("HEX 0B 03"), "BAD_VOLUME_VALUE");
+}
+
 void test_hex_matches_binary_decoder() {
     ParsedLine hex = parse("HEX 01 C8 00 CE FF 64");
     assertCommand(hex, CommandType::Move);
@@ -168,7 +178,7 @@ void test_hex_matches_binary_decoder() {
     TEST_ASSERT_EQUAL_UINT8(5, compact.command.ping.seq);
 
     assertError(parse("HEX 0A 00"), "BAD_LENGTH");
-    assertError(parse("HEX 0B"), "UNKNOWN_TYPE");
+    assertError(parse("HEX 0C"), "UNKNOWN_TYPE");
     assertError(parse("HEX"), "BAD_ARGS");
     assertError(parse("HEX zz"), "BAD_ARGS");
     assertError(parse("HEX 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F 10 11 12 13 14 15"), "BAD_ARGS");
@@ -208,6 +218,7 @@ int main(int, char**) {
     RUN_TEST(test_simple_commands);
     RUN_TEST(test_actions);
     RUN_TEST(test_hex_matches_binary_decoder);
+    RUN_TEST(test_volume_hex);
     RUN_TEST(test_unknown_and_crlf);
     RUN_TEST(test_format_status_line);
     return UNITY_END();

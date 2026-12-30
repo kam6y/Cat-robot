@@ -3,6 +3,48 @@ import XCTest
 
 @MainActor
 final class SentenceReplyPlaybackTests: XCTestCase {
+    func testLateVolumeInstructionDropsUnplayedSuccessEvenAfterSynthesis() async throws {
+        let final = "CAROT_ACTIONS\n{\"volume\":{\"steps\":1}}\n上げたよ。"
+        let server = FakeHermesServer(runs: [hermesAccepted("r")],
+            polls: ["r": [.gated("final", hermesRun("r", "completed", output: final))]],
+            events: ["r": .lines([#"data: {"event":"message.delta","run_id":"r","delta":"うん。上げたよ。"}"#], holdOpen: true)])
+        let connection = HermesConnection(endpoint: URL(string: "https://hermes.test")!, credential: .init(apiKey: "test"))
+        let device = DeviceActionRecorder(.init(volume: .changed))
+        let service = HermesConversationService(connection: { connection }, transport: server,
+            records: InMemoryHermesSessionRecordStore(), deviceActions: device.perform)
+        let player = ControlledPCMPlayer()
+        let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 },
+            synthesize: { _, _ in SpeechPCM(samples: [0.25], sampleRate: 24_000) })
+        var played = [String]()
+        var prefetched = false
+        var corrected = false
+        speaker.onInput = { text, _ in played.append(text) }
+        speaker.onSynthesis = { index, point in
+            if index == 1 && point == "synthesisFinished" { prefetched = true }
+        }
+        let coordinator = ReplyPlaybackCoordinator(reply: service, speaker: speaker)
+        let turn = Task {
+            try await coordinator.run(prompt: "音量を上げて", trace: nil, isVoice: true) {
+                if case .caption(let text) = $0, text.hasPrefix("音量はそのまま") { corrected = true }
+            }
+        }
+        let ready = await pollUntil { prefetched && player.played.count == 1 }
+        XCTAssertTrue(ready)
+        await server.release("final")
+        let heardCorrection = await pollUntil { corrected }
+        XCTAssertTrue(heardCorrection)
+        for index in 0..<4 {
+            let started = await pollUntil { player.played.count > index }
+            guard started else { break }
+            player.complete(index)
+            if played.last?.contains("頼んでくれる") == true { break }
+        }
+        let answer = try await turn.value
+        XCTAssertEqual(played.joined(), "うん。" + answer)
+        let plans = await device.plans
+        XCTAssertTrue(plans.isEmpty)
+    }
+
     func testHermesPlaysCompleteStreamedSentencesWhileTheFinalAnswerIsPending() async throws {
         try await checkHermesFirstSentence(final: "こんにちは。会えてよかった。", expected: ["こんにちは。", "会えてよかった。"])
     }

@@ -103,6 +103,9 @@ final class FakeRobotTransport: RobotTransport {
         case (8, 9): return .setLimits(.init(yawVelocityDeci: u(1), pitchVelocityDeci: u(3),
                                             yawAngleDeci: s(5), pitchAngleDeci: s(7)))
         case (9, 2): return .ping(seq: b[1])
+        case (11, 2):
+            guard let key = VolumeKey(rawValue: b[1]) else { XCTFail("Unknown volume key"); return nil }
+            return .volume(key)
         default: XCTFail("Malformed command at the transport boundary"); return nil
         }
     }

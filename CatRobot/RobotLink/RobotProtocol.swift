@@ -32,6 +32,7 @@ struct RobotLimits: Equatable, Sendable {
 
 struct RobotInfo: Equatable, Sendable {
     static let anchoredGestureCapability: UInt8 = 1 << 1
+    static let volumeCapability: UInt8 = 1 << 2
 
     let protocolVersion: UInt8
     let major: UInt8
@@ -64,6 +65,7 @@ struct RobotStatusFlags: OptionSet, Sendable {
     static let returning = Self(rawValue: 1 << 8)
     static let pairOpen = Self(rawValue: 1 << 9)
     static let saveError = Self(rawValue: 1 << 10)
+    static let volumeReady = Self(rawValue: 1 << 11)
 }
 
 extension RobotStatusFlags {
@@ -99,6 +101,10 @@ struct RobotStatus: Equatable, Sendable {
     }
 }
 
+enum VolumeKey: UInt8, Sendable {
+    case up = 1, down = 2
+}
+
 enum RobotCommand: Equatable, Sendable {
     case move(yawDeci: Int16, pitchDeci: Int16, speed: UInt8)
     case gestureAt(id: UInt8, ampDeci: UInt8, repeats: UInt8, speed: UInt8, yawDeci: Int16, pitchDeci: Int16)
@@ -109,6 +115,7 @@ enum RobotCommand: Equatable, Sendable {
     case saveCalibration(req: UInt8)
     case setLimits(RobotLimits)
     case ping(seq: UInt8)
+    case volume(VolumeKey)
 }
 
 enum RobotProtocolError: Error, Equatable {
@@ -148,6 +155,8 @@ enum RobotProtocol {
                 + littleEndian(limits.yawAngleDeci) + littleEndian(limits.pitchAngleDeci)
         case let .ping(seq):
             bytes = [9, seq]
+        case let .volume(key):
+            bytes = [11, key.rawValue]
         }
         return Data(bytes)
     }

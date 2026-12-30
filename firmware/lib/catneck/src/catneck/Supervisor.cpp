@@ -180,6 +180,8 @@ void Supervisor::onCommand(const Command& command, uint32_t nowMillis) {
             return;
         case CommandType::Stop:
             return;  // 上で処理済み
+        case CommandType::Volume:
+            return;  // 首の状態・通信途絶の判定・拒否数を変えない
     }
 }
 

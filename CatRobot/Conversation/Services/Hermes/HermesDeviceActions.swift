@@ -10,6 +10,8 @@ struct HermesDeviceActions: Decodable, Sendable {
     let look: Bool?
     let moveHead: Movement?
     let express: Expression?
+    /// 音声で頼まれた音量の変更。読めない中身は `.invalid` にし、首・表情や返事は失敗させない。
+    var volume: VolumeRequest? = nil
 
     struct Movement: Decodable, Sendable {
         let gesture: String
@@ -23,7 +25,7 @@ struct HermesDeviceActions: Decodable, Sendable {
         enum CodingKeys: String, CodingKey { case expression, holdSeconds = "hold_seconds" }
     }
 
-    enum CodingKeys: String, CodingKey { case look, moveHead = "move_head", express }
+    enum CodingKeys: String, CodingKey { case look, moveHead = "move_head", express, volume }
 
     /// nil は普通の返事。制御が崩れているとき、動作が無いとき、look を頼まずに言葉が無いときは throw（何も動かさない）。
     static func parse(_ text: String) throws -> (actions: Self, speech: String)? {
@@ -78,6 +80,30 @@ struct HermesDeviceActions: Decodable, Sendable {
     }
 }
 
+extension HermesDeviceActions {
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        look = try fields.decodeIfPresent(Bool.self, forKey: .look)
+        moveHead = try fields.decodeIfPresent(Movement.self, forKey: .moveHead)
+        express = try fields.decodeIfPresent(Expression.self, forKey: .express)
+        volume = fields.contains(.volume)
+            ? VolumeRequest(control: (try? fields.decode([String: Int].self, forKey: .volume)) ?? [:]) : nil
+    }
+}
+
+private extension VolumeRequest {
+    /// `steps`・`percent`・`points` のどれか 1 つだけを、決めた範囲の整数で受け取る。
+    init(control: [String: Int]) {
+        guard control.count == 1, let (name, value) = control.first else { self = .invalid; return }
+        switch name {
+        case "steps" where value != 0 && (-16...16).contains(value): self = .steps(value)
+        case "percent" where (0...100).contains(value): self = .percent(value)
+        case "points" where value != 0 && (-100...100).contains(value): self = .points(value)
+        default: self = .invalid
+        }
+    }
+}
+
 // 早く始めた指示と確定した指示を、部品（look・首・表情）ごとに比べる。同じ部品はもう一度は動かさない。
 extension HermesDeviceActions: Equatable {}
 extension HermesDeviceActions.Movement: Equatable {
@@ -105,16 +131,22 @@ extension HermesDeviceActions {
     func subtracting(_ done: HermesDeviceActions?) -> HermesDeviceActions {
         HermesDeviceActions(look: look == true && done?.look != true ? true : nil,
                             moveHead: moveHead == done?.moveHead ? nil : moveHead,
-                            express: express == done?.express ? nil : express)
+                            express: express == done?.express ? nil : express,
+                            volume: volume == done?.volume ? nil : volume)
     }
 
-    var isEmpty: Bool { look != true && moveHead == nil && express == nil }
+    /// 確定前に始めてよい部品だけ。音量は確定した返事で一度だけ変える。
+    var withoutVolume: HermesDeviceActions { HermesDeviceActions(look: look, moveHead: moveHead, express: express) }
+
+    var isEmpty: Bool { look != true && moveHead == nil && express == nil && volume == nil }
 }
 
 struct HermesDeviceFeedback: Sendable {
     /// 撮影の結果。首・表情の予約結果は会話に含めない。
     var cameraMessage: String?
     var jpeg: Data?
+    /// 音量を変えた結果。頼まれていないときと、確かめられなかったときは nil。
+    var volume: VolumeResult?
 }
 
 extension RobotConversationToolProvider {
@@ -128,6 +160,10 @@ extension RobotConversationToolProvider {
         if let face = actions.express {
             _ = try await ExpressTool(expressions: expressions, startsBeforeSpeech: true).call(arguments:
                 .init(expression: face.expression, hold_seconds: face.holdSeconds))
+        }
+        // 撮影と重なったら撮影だけにする。写真の答えを待つ間に音量だけが変わらない。
+        if actions.look != true, let request = actions.volume, request != .invalid {
+            result.volume = try await volume?.adjust(request) ?? .unavailable
         }
         if actions.look == true {
             let capture = try await LookTool(look: look).call(arguments: .init(purpose: "この返答で目の前を確認する"))

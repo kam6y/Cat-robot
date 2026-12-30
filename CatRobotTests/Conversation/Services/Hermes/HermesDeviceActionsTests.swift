@@ -41,6 +41,88 @@ final class HermesDeviceActionsTests: XCTestCase {
         }
     }
 
+    private func control(_ json: String) throws -> HermesDeviceActions {
+        try XCTUnwrap(HermesDeviceActions.parse("CAROT_ACTIONS\n\(json)\nこれくらいでどう？")).actions
+    }
+
+    func testVolumeOnlyControl() throws {
+        for (json, request) in [(#"{"steps":-2}"#, VolumeRequest.steps(-2)), (#"{"steps":16}"#, .steps(16)),
+                                (#"{"percent":0}"#, .percent(0)), (#"{"percent":100}"#, .percent(100)),
+                                (#"{"points":-100}"#, .points(-100)), (#"{"points":10}"#, .points(10))] {
+            XCTAssertEqual(try control(#"{"volume":\#(json)}"#).volume, request, json)
+        }
+        guard case .control(let actions, let speech) = HermesDeviceActions.streamed(
+            "CAROT_ACTIONS\n" + #"{"volume":{"steps":1}}"# + "\nこれ") else { return XCTFail("volume is a control") }
+        XCTAssertEqual(actions.volume, .steps(1))
+        XCTAssertEqual(speech, "これ")
+        XCTAssertNil(try control(#"{"express":{"expression":"happy"}}"#).volume)
+        XCTAssertNil(try HermesDeviceActions.parse(#"{"volume":{"steps":1}}"#))
+    }
+
+    /// 音量の中身だけが読めないときは、ほかの部品と返事を失敗させない。ほかの部品の誤りは今までどおり全体の失敗。
+    func testUnreadableVolumeStaysSeparateFromOtherActions() throws {
+        for value in [#"{"steps":0}"#, #"{"steps":30}"#, #"{"steps":-17}"#, #"{"steps":"2"}"#, #"{"steps":1.5}"#,
+                      #"{"steps":true}"#, #"{"steps":null}"#, #"{"steps":-9223372036854775808}"#,
+                      #"{"percent":-1}"#, #"{"percent":101}"#, #"{"points":0}"#, #"{"points":101}"#,
+                      #"{"steps":1,"percent":50}"#, #"{"steps":1,"note":"x"}"#, #"{"level":3}"#,
+                      "{}", "null", "true", "1", #""up""#, "[1]"] {
+            let actions = try control(#"{"volume":\#(value),"express":{"expression":"happy"}}"#)
+            XCTAssertEqual(actions.volume, .invalid, value)
+            XCTAssertEqual(actions.express?.expression, "happy", value)
+        }
+        XCTAssertEqual(try control(#"{"volume":{"steps":30}}"#).volume, .invalid)
+        XCTAssertThrowsError(try HermesDeviceActions.parse(
+            "CAROT_ACTIONS\n" + #"{"volume":{"steps":1},"look":"yes"}"# + "\nこれくらいでどう？"))
+    }
+
+    func testVolumeWaitsForTheConfirmedReply() throws {
+        let actions = try control(#"{"volume":{"steps":1},"express":{"expression":"happy"}}"#)
+        XCTAssertNil(actions.withoutVolume.volume)
+        XCTAssertEqual(actions.withoutVolume.express, actions.express)
+        let rest = actions.subtracting(actions.withoutVolume)
+        XCTAssertEqual(rest.volume, .steps(1))
+        XCTAssertNil(rest.express)
+        XCTAssertFalse(rest.isEmpty)
+        XCTAssertTrue(try control(#"{"volume":{"steps":1}}"#).withoutVolume.isEmpty)
+        XCTAssertTrue(actions.subtracting(actions).isEmpty)
+    }
+
+    func testVolumeIsAdjustedThroughTheRobotButNeverWithACaptureOrAnUnreadableRequest() async throws {
+        let audio = VolumeOutputFake(), h = RobotLinkHarness()
+        await h.connectReady(status: robotStatus(flags: [.link, .volumeReady]), capabilities: 6)
+        let tools = RobotConversationToolProvider(
+            motion: MotionControllerSpy(), volume: VolumeController(link: h.link, audio: audio, clock: h.clock))
+        for ignored in [#"{"look":true,"volume":{"steps":1}}"#, #"{"volume":{"steps":30}}"#] {
+            let feedback = try await tools.perform(try control(ignored))
+            XCTAssertNil(feedback.volume, ignored)
+        }
+        XCTAssertTrue(h.transport.commands.isEmpty)
+
+        let actions = try control(#"{"volume":{"steps":-1}}"#)
+        let adjusting = Task { try await tools.perform(actions) }
+        await h.drain()
+        XCTAssertEqual(h.transport.commands, [.volume(.down)])
+        audio.outputVolume = 0.45
+        await h.clock.advance(by: 0.04)
+        let feedback = try await adjusting.value
+        XCTAssertEqual(feedback.volume, .changed)
+
+        let withoutRobot = try await RobotConversationToolProvider(motion: MotionControllerSpy()).perform(actions)
+        XCTAssertEqual(withoutRobot.volume, .unavailable)
+    }
+
+    /// Hermes に見せる例が、端末で読める形と同じであること。音量は音声のターンだけに教える。
+    func testVoicePersonaTeachesAVolumeControlTheAppCanRead() throws {
+        let voice = HermesConversationInstructions.voiceDevicePersona
+        XCTAssertTrue(voice.hasPrefix(HermesConversationInstructions.devicePersona))
+        XCTAssertFalse(HermesConversationInstructions.devicePersona.contains("volume"))
+        let example = try XCTUnwrap(voice.range(of: "CAROT_ACTIONS\n{\"volume\""))
+        let lines = voice[example.lowerBound...].split(separator: "\n").prefix(3).joined(separator: "\n")
+        let parsed = try XCTUnwrap(HermesDeviceActions.parse(lines))
+        XCTAssertEqual(parsed.actions.volume, .steps(-2))
+        XCTAssertFalse(parsed.speech.isEmpty)
+    }
+
     func testHermesActionsUseSameTurnAndReturnOneJPEG() async throws {
         let motion = MotionControllerSpy(), face = FaceExpressionHarness()
         let camera = ImmediateSnapshotCamera()
@@ -85,4 +167,10 @@ final class HermesDeviceActionsTests: XCTestCase {
         XCTAssertEqual(rejected.cameraMessage, "この返答では画像を取得できません")
         XCTAssertEqual(camera.requests, 0)
     }
+}
+
+@MainActor
+private final class VolumeOutputFake: VolumeOutputReading {
+    var outputVolume: Float = 0.5
+    var events: AsyncStream<AudioSessionEvent> { AsyncStream { _ in } }
 }

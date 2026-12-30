@@ -98,12 +98,15 @@ def main() -> int:
         return 1
     try:
         if line:
-            for attempt in (1, 2):
+            # 応答が失われても、1押しのつもりで音量を2段変えない。
+            is_volume = "".join(line.split()).upper().startswith("HEX0B")
+            attempts = 1 if is_volume else 2
+            for attempt in range(attempts):
                 print(f"> {line}", flush=True)
                 send_line(ser, line)
                 if read_lines(ser, args.quiet, args.max) > 0:
                     break
-                if attempt == 1:
+                if attempt + 1 < attempts:
                     print("(応答なし。もう一度送ります)", file=sys.stderr, flush=True)
             else:
                 print("(応答なし)", file=sys.stderr, flush=True)

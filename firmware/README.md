@@ -27,8 +27,9 @@ python3 tools/test_servo_driver.py                                # PWM停止・
 ```
 
 - ポート名は `ls /dev/cu.usbmodem*` で探す（本機は `/dev/cu.usbmodem101`。USB の差し口で番号が変わる）
-- `pio run -e xiao_bringup -t upload …` はサーボ出力だけを無効にした同じファームウェア。利用者が付いていないときの
-  書き込み・シリアル・BLE の確認にはこれを使う。通常の `xiao` は電源投入 500 ms 後に中立を出力して首を動かしうる
+- `pio run -e xiao_bringup -t upload …` はサーボ出力を無効にし、シリアルからの音量キー試験を有効にする。
+  利用者が付いていないときの書き込み・シリアル・BLE の確認にはこの試験版を使う。
+  通常の `xiao` は電源投入 500 ms 後に中立を出力して首を動かしうる
 - シリアルポートを開くと XIAO がリセットされることがある（ESP32-C3 の USB Serial/JTAG は「RTS オン・DTR オフ」でリセット）。
   `platformio.ini` の `monitor_dtr = 1` / `monitor_rts = 1` と `tools/serial_cli.py` はこれを避ける開き方をしている
 
@@ -46,6 +47,34 @@ python3 tools/test_servo_driver.py                                # PWM停止・
 アプリは接続時にInfoの能力bit1（姿勢を指定したジェスチャー）を確認する。顔追尾オンの会話中は`GESTURE_AT`で現在の指令姿勢を基準に動かす。
 頷き・首振り・首かしげ・見上げる／見下ろす動作は同じ姿勢へ戻り、可動端では振幅を縮める。
 顔追尾オフ・シリアル・Macの試験ツールでは、同じ命令の基準を中立（0°, 0°）に指定する。背景・切断時の安全復帰は正面へ戻る。
+
+## 音量キーの実機確認（FW 0.4.0）
+
+従来の首のサービスと音量用のHIDを同じ接続で使う。プロトコルは1のまま、Infoの能力bit2が音量対応、
+STATUSのbit11（`0x0800`）が音量キーを送れる状態を表す。音量を変えるのは接続中の1台だけ。
+コマンド `0B 01` で上げ、`0B 02` で下げる。1通で押下と解放を1回ずつ行う。受け取ったことと
+iPhone側の音量が変わったことは別なので、指令を自動再送しない。
+
+1. 書き込み前に `INFO` の個体、校正、反転、ゲイン、保存済みかどうか、登録数を控える。
+   試験機5E8Eは180°、両軸11.11 µs/°。別個体の数値を移さない。
+2. `xiao_bringup` で起動し、`INFO` の `pwm=off` と保存設定を照合する。まずは既存の登録で
+   iPhoneからCaRotに接続し、`STATUS` のbit11を確認する。新規登録が必要なときだけ
+   起動後60秒の登録受付を使う。登録をまとめて消す操作は行わない。
+   5E8Eでは旧版の登録のままだと首の通信ができてもbit11が立たなかった。iPhoneの
+   「設定」→「Bluetooth」で該当する1台だけ登録を解除し、USBから `PAIR OPEN` を送った後、
+   60秒以内にCaRotアプリから再登録するとbit11が立ち、再起動後も復帰した。
+3. 音量を低めにしたiPhoneでCaRotの会話を開き、次のコマンドを1つずつ実行する。
+   シリアルの `OK` は押下通知を送信できたことを示す。iPhoneで上下が各1段だけか確認する。
+   `serial_cli.py` は音量キーを応答がなくても再送しない。
+
+```sh
+uv run tools/serial_cli.py --port /dev/cu.usbmodem101 HEX 0B 02
+uv run tools/serial_cli.py --port /dev/cu.usbmodem101 HEX 0B 01
+```
+
+試験版で未接続・未購読・押下中の場合は `ERR VOLUME_NOT_READY`、通常版でシリアルから操作すると
+`ERR BRINGUP_ONLY` を返す。音量命令は首の通信途絶タイマーを延長しない。
+実機での確認項目は[音量操作の設計](../docs/superpowers/specs/2026-12-30-carot-voice-volume-design.md)を参照。
 
 ## 試験ツール（Mac）
 

@@ -71,7 +71,8 @@ struct ProvisionalReplySpeech {
     }
 
     /// 確定した本文のうち、まだ出していない文。
-    mutating func reconcile(_ final: String) throws -> [SpeechSentence] {
+    mutating func reconcile(_ final: String, replacingDrafts: Bool = false) throws -> [SpeechSentence] {
+        if replacingDrafts { heard.removeAll() }
         var buffer = ReplySentenceStreamBuffer()
         let sentences = try buffer.receive(final, final: true)
         var matched = 0

@@ -3,6 +3,50 @@ import XCTest
 
 @MainActor
 final class ConversationViewModelTests: XCTestCase {
+    private func volumeHarness(_ value: String, device: DeviceActionRecorder) -> ConversationHarness {
+        let response = "CAROT_ACTIONS\n{\"volume\":\(value)}\nこれくらいでどうかな？"
+        let server = FakeHermesServer(runs: [hermesAccepted("r")],
+                                      polls: ["r": [hermesRun("r", "completed", output: response)]])
+        let service = HermesConversationService(connection: {
+            HermesConnection(endpoint: URL(string: "https://hermes.test/")!, credential: .init(apiKey: "fake"))
+        }, transport: server, records: InMemoryHermesSessionRecordStore(), clock: SteppingHermesClock(),
+           deviceActions: device.perform)
+        return ConversationHarness(replyOverride: service)
+    }
+
+    func testFailureSpeaksLocalGuidanceAndListens() async {
+        for (value, calls) in [(#"{"steps":30}"#, 0), (#"{"steps":"2"}"#, 0), (#"{"steps":1}"#, 1)] {
+            let device = DeviceActionRecorder(.init(volume: .unavailable))
+            let h = volumeHarness(value, device: device)
+            await h.completeTurn("音量を上げて", at: 0)
+            let plans = await device.plans
+            let spoken = await h.speaker.texts.joined()
+            XCTAssertEqual(plans.count, calls)
+            XCTAssertTrue(spoken.contains(calls == 0 ? "もう一度" : "リモコン"), spoken)
+            XCTAssertFalse(spoken.contains("これくらい"))
+            XCTAssertEqual(h.sut.viewState.phase, .listening)
+            await h.sut.shutdown()
+        }
+    }
+
+    func testRouteChangeWhileAdjustingDiscardsSpeechAndPauses() async {
+        let gate = ConversationTestGate()
+        let device = DeviceActionRecorder(.init(volume: .changed), gate: gate)
+        let h = volumeHarness(#"{"steps":1}"#, device: device)
+        let turn = Task { await h.completeTurn("音量を上げて", at: 0) }
+        let waiting = await pollUntil { await !device.plans.isEmpty }
+        XCTAssertTrue(waiting)
+        let pause = Task { await h.sut.handleAudioSessionEvent(.routeChanged) }
+        let cancelled = await pollUntil { await device.didCancel }
+        await gate.open()
+        await pause.value
+        await turn.value
+        XCTAssertTrue(cancelled)
+        XCTAssertEqual(h.sut.viewState.phase, .paused)
+        let speech = await h.speaker.texts
+        XCTAssertTrue(speech.isEmpty)
+        await h.sut.shutdown()
+    }
     func testTypedFillerIsSubmittedAndEmptyTypedInputIsNot() async {
         let harness = ConversationHarness()
         harness.attention.isFacingScreen = false

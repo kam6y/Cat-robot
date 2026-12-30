@@ -14,7 +14,7 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "312DE8CA4CDB5B2CDA29D4F64B793998"
+               BlueprintIdentifier = "0A6572F50460C0A01A727B5DC4ABA85C"
                BuildableName = "CatRobot.app"
                BlueprintName = "CatRobot"
                ReferencedContainer = "container:CatRobot.xcodeproj">
@@ -28,7 +28,7 @@
             buildForAnalyzing = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "62E306E9F39AF9E59F03EE4753C883D5"
+               BlueprintIdentifier = "E627C6BDC88B9BCFD4BE8E695AAC47F9"
                BuildableName = "CatRobotTests.xctest"
                BlueprintName = "CatRobotTests"
                ReferencedContainer = "container:CatRobot.xcodeproj">
@@ -44,7 +44,7 @@
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "312DE8CA4CDB5B2CDA29D4F64B793998"
+            BlueprintIdentifier = "0A6572F50460C0A01A727B5DC4ABA85C"
             BuildableName = "CatRobot.app"
             BlueprintName = "CatRobot"
             ReferencedContainer = "container:CatRobot.xcodeproj">
@@ -57,7 +57,7 @@
             parallelizable = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "62E306E9F39AF9E59F03EE4753C883D5"
+               BlueprintIdentifier = "E627C6BDC88B9BCFD4BE8E695AAC47F9"
                BuildableName = "CatRobotTests.xctest"
                BlueprintName = "CatRobotTests"
                ReferencedContainer = "container:CatRobot.xcodeproj">
@@ -91,7 +91,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "312DE8CA4CDB5B2CDA29D4F64B793998"
+            BlueprintIdentifier = "0A6572F50460C0A01A727B5DC4ABA85C"
             BuildableName = "CatRobot.app"
             BlueprintName = "CatRobot"
             ReferencedContainer = "container:CatRobot.xcodeproj">
@@ -108,7 +108,7 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "312DE8CA4CDB5B2CDA29D4F64B793998"
+            BlueprintIdentifier = "0A6572F50460C0A01A727B5DC4ABA85C"
             BuildableName = "CatRobot.app"
             BlueprintName = "CatRobot"
             ReferencedContainer = "container:CatRobot.xcodeproj">

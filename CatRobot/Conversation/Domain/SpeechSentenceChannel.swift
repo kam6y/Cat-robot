@@ -9,6 +9,7 @@ enum SpeechSentenceInput: Sendable {
 actor SpeechSentenceChannel {
     private let capacity: Int
     private var queue: [SpeechSentence] = []
+    private(set) var draftsDiscarded = false
     private var candidate: SpeechSentence?
     private var offeredPreparation = false
     private var hasCommittedSentence = false
@@ -30,7 +31,18 @@ actor SpeechSentenceChannel {
         }
     }
 
+    /// The producer can invalidate drafts even while the enqueue task is blocked on a full queue.
+    func discardDrafts() {
+        draftsDiscarded = true
+        queue.removeAll { $0.isProvisional }
+        if let waiting = sender, waiting.1.isProvisional {
+            sender = nil
+            waiting.2.resume()
+        }
+    }
+
     func send(_ sentence: SpeechSentence) async throws {
+        if sentence.isProvisional && draftsDiscarded { return }
         let id = UUID()
         try await withTaskCancellationHandler {
             try Task.checkCancellation()

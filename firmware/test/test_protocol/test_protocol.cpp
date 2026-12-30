@@ -87,8 +87,29 @@ void test_anchored_gesture_rejects_bad_length_and_id() {
     }
 }
 
+void test_volume_command() {
+    TEST_ASSERT_TRUE(decode({0x0B, 1}).ok);
+    TEST_ASSERT_TRUE(decode({0x0B, 2}).ok);
+    TEST_ASSERT_FALSE(decode({0x0B, 0}).ok);
+    TEST_ASSERT_FALSE(decode({0x0B, 3}).ok);
+    TEST_ASSERT_FALSE(decode({0x0B, 1, 2}).ok);
+    TEST_ASSERT_EQUAL(static_cast<int>(DecodeError::BadLength), static_cast<int>(decode({0x0B}).error));
+    TEST_ASSERT_EQUAL_UINT8(1, decode({0x0B, 1}).command.volume);
+    TEST_ASSERT_EQUAL_UINT8(2, decode({0x0B, 2}).command.volume);
+}
+
+void test_invalid_volume_never_routes_to_neck() {
+    const uint8_t invalid[] = {0x0B, 3, 0};
+    const uint8_t move[] = {0x01};
+    TEST_ASSERT_TRUE(isVolumePacket(invalid, 1));
+    TEST_ASSERT_TRUE(isVolumePacket(invalid, 2));
+    TEST_ASSERT_TRUE(isVolumePacket(invalid, 3));
+    TEST_ASSERT_FALSE(isVolumePacket(move, 1));
+    TEST_ASSERT_FALSE(isVolumePacket(nullptr, 0));
+}
+
 void test_decode_unknown_type() {
-    DecodeResult r = decode({0x0B});
+    DecodeResult r = decode({0x0C});
     TEST_ASSERT_FALSE(r.ok);
     TEST_ASSERT_EQUAL(static_cast<int>(DecodeError::UnknownType), static_cast<int>(r.error));
     DecodeResult z = decode({0x00, 1, 2});
@@ -218,6 +239,8 @@ int main(int, char**) {
     RUN_TEST(test_obsolete_gesture_opcode_is_unknown);
     RUN_TEST(test_decode_rejects_bad_lengths);
     RUN_TEST(test_decode_unknown_type);
+    RUN_TEST(test_volume_command);
+    RUN_TEST(test_invalid_volume_never_routes_to_neck);
     RUN_TEST(test_decode_anchored_gesture_packet);
     RUN_TEST(test_anchored_gesture_rejects_bad_length_and_id);
     RUN_TEST(test_decode_torque_and_set_limits);

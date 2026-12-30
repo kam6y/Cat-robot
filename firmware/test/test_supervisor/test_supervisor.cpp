@@ -239,6 +239,27 @@ void test_move_from_idle_activates_and_moves() {
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 1500.0f, sim.out.yawPulseUs);
 }
 
+void test_volume_does_not_refresh_silence() {
+    Sim sim;
+    sim.bootToIdle();
+    const uint8_t bytes[] = {0x0B, 1};
+    const auto volume = decodeCommand(bytes, sizeof bytes);
+    TEST_ASSERT_TRUE(volume.ok);
+    sim.send(volume.command);
+    sim.advance(20);
+    assertState(sim, SupervisorState::Idle);
+    TEST_ASSERT_FALSE(sim.out.pwmEnabled);
+    sim.send(moveCmd(20, -5));
+    sim.advance(2980);
+    assertState(sim, SupervisorState::Active);
+    const auto before = sim.st();
+    sim.send(volume.command);
+    TEST_ASSERT_EQUAL_UINT16(before.flags, sim.st().flags);
+    TEST_ASSERT_EQUAL_UINT8(0, sim.st().rejectedCount);
+    sim.advance(20);
+    assertState(sim, SupervisorState::Returning);
+}
+
 void test_silence_3s_returns_then_relaxes() {
     {
         Sim sim;
@@ -1178,6 +1199,7 @@ int main(int, char**) {
     RUN_TEST(test_boot_discards_requests_but_remembers_stop);
     RUN_TEST(test_move_from_idle_activates_and_moves);
     RUN_TEST(test_silence_3s_returns_then_relaxes);
+    RUN_TEST(test_volume_does_not_refresh_silence);
     RUN_TEST(test_disconnect_during_gesture_hands_over_smoothly);
     RUN_TEST(test_ping_after_reconnect_does_not_resume);
     RUN_TEST(test_return_deadline_2s);

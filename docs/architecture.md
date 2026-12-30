@@ -87,6 +87,9 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 - **`MotionCoordinator`**: 首の動作の調停。
   - Hermes が `move_head` で選んだジェスチャの即時開始（1 ターンあたりの予算は 4 秒）、待機時の微動、追尾との調停、STOP の規則、強度（SET_LIMITS）を扱う。
   - 待機時の微動は、顔の計画からの要求（`requestIdleFaceMotion`）だけで動く。4〜10 秒ごとに乱数で動かす旧来の内蔵スケジューラは、2026-11-07 に撤去した。
+- **音量の変更**　確定した音声ターンに限り、`HermesConversationService` が最初の返事の制御行から `volume` を取り出す。首と表情の先行実行から音量を除き、撮影・文字入力・再生済みの応答では音量を変えない。調整結果を待ってから成功時は同じ生成の本文、失敗時は端末の案内を読み上げる。
+  - `VolumeController` は会話用の音声セッションと `RobotLink` を共有する。STOP と PING を優先し、送信直前にも接続・期限・音量を確認する。1押しごとに `outputVolume` を読み、指定方向への変化とその後の新たな ready を待って次へ進む。目標をまたいでも押し戻さない。
+  - 1段750 ms、全体10秒・20押しが上限。出力先の変更、割り込み、取消、切断で残りを破棄する。送信済みの1押しは取り消せず、同時に押された本体ボタンとの区別もできない。
 - **`RobotLink`**: BLE の通信。
   - 接続、暗号化、handshake、heartbeat、STATUS の鮮度。
   - コマンドを受け付けるかの判定と queue（同じグループは置き換え、motion 系は 0.3 秒で期限切れ、token を無効にすると queue から除く）。
@@ -107,6 +110,7 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 
 - **`lib/catneck`**: `Protocol`（v1）、`SerialParser`、`Planner`、`Gesture`、`Axis`、`Supervisor`（安全状態機械）。
   - ACTIVE で動作・保守の通信（PING を含む）が 3 秒途絶えると RETURNING に入り、安全復帰速度で中立へ戻る。中立に着くか 2 秒の期限（期限では止まれる位置で保持）で RELAX_WAIT、さらに 2 秒で IDLE。BLE が切断されたら ACTIVE から待たずに RETURNING に入る。
+- **音量リモコン**　FW 0.4.0 は同じ接続に HID Consumer Control を追加する。Info の bit2 が対応、STATUS の bit11 が送信可能。暗号化・登録・購読と接続世代を確認し、`0x0B` の指示で上げるか下げるかを1回通知する。`VolumeKey` は40 ms 後から解放を試み、解放できないまま200 ms に達したら切断する。押下は再送せず、首の通信途絶判定も延長しない。iOS が HID 接続を保つ場合、背景化だけでは BLE が切れず、首の復帰開始が最後の首の通信から3秒後になることがある。
 - **`src`**: `main`、`Console`、platform（`BleTransport`（NimBLE）、`NvsStorage`、`SerialTransport`、`ServoDriver`）。
 - **ビルドの env**: `xiao`（実機用）、`xiao_bringup`（サーボを出力しない）、`native`（ホストでの単体テスト）。
 

@@ -9,12 +9,14 @@ struct RobotConversationToolProvider: ConversationToolProvider {
     let motion: any RobotMotionControlling
     let expressions: any FaceExpressionControlling
     let look: any LookControlling
+    let volume: VolumeController?
 
     init(motion: any RobotMotionControlling, expressions: any FaceExpressionControlling = NoopFaceExpressionController(),
-         look: any LookControlling = NoopLookController()) {
+         look: any LookControlling = NoopLookController(), volume: VolumeController? = nil) {
         self.motion = motion
         self.expressions = expressions
         self.look = look
+        self.volume = volume
     }
 
     func tools() -> [any Tool] {

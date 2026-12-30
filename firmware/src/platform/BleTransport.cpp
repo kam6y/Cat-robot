@@ -1,6 +1,7 @@
 #include "platform/BleTransport.h"
 
 #include <Arduino.h>
+#include <NimBLEHIDDevice.h>
 
 #include <cstdio>
 #include <cstring>
@@ -36,15 +37,22 @@ class ServerCallbacks : public NimBLEServerCallbacks {
 class WriteCallbacks : public NimBLECharacteristicCallbacks {
 public:
     explicit WriteCallbacks(BleTransport::BleEvent::Kind kind) : kind_(kind) {}
-    void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo&) override {
+    void onWrite(NimBLECharacteristic* characteristic, NimBLEConnInfo& info) override {
         const NimBLEAttValue& value = characteristic->getValue();
-        if (g_transport) g_transport->pushEvent(kind_, value.data(), value.size());
+        if (g_transport) g_transport->pushEvent(kind_, value.data(), value.size(), info.getConnHandle());
     }
 
 private:
     BleTransport::BleEvent::Kind kind_;
 };
 
+class VolumeCallbacks : public NimBLECharacteristicCallbacks {
+    void onSubscribe(NimBLECharacteristic*, NimBLEConnInfo& info, uint16_t value) override {
+        if (g_transport) g_transport->onVolumeSubscription(info.getConnHandle(), (value & 1) != 0);
+    }
+};
+
+VolumeCallbacks g_volumeCallbacks;
 ServerCallbacks g_serverCallbacks;
 WriteCallbacks g_commandCallbacks(BleTransport::BleEvent::Kind::CommandWrite);
 WriteCallbacks g_calibrationCallbacks(BleTransport::BleEvent::Kind::CalibrationWrite);
@@ -91,7 +99,7 @@ void BleTransport::begin(Supervisor& supervisor, uint32_t nowMillis) {
     info.minor = config::kFwMinor;
     info.patch = config::kFwPatch;
     info.hwId = config::kHwId;
-    info.caps = InfoCapabilities::AnchoredGesture;
+    info.caps = InfoCapabilities::AnchoredGesture | InfoCapabilities::Volume;
     uint8_t infoBytes[kInfoSize];
     encodeInfo(info, infoBytes);
     infoChar->setValue(infoBytes, sizeof infoBytes);
@@ -99,12 +107,29 @@ void BleTransport::begin(Supervisor& supervisor, uint32_t nowMillis) {
     statusChar_->setValue(zeros, kStatusSize);
     calibrationChar_->setValue(zeros, kCalibrationSize);
     limitsChar_->setValue(zeros, kLimitsSize);
-    service->start();
+    // Consumer Controlだけ。Report IDはReport Referenceに入り、通知は1バイト。
+    static uint8_t reportMap[] = {
+        0x05, 0x0C, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x01,
+        0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02,
+        0x09, 0xE9, 0x09, 0xEA, 0x81, 0x02, // bit0=Volume Up、bit1=Volume Down
+        0x75, 0x06, 0x95, 0x01, 0x81, 0x03, 0xC0
+    };
+    static NimBLEHIDDevice hid(server_);
+    hid.setManufacturer("CaRot");
+    hid.setPnp(0x02, 0, 0, 0x0400);
+    hid.setHidInfo(0, 0x02);
+    hid.setBatteryLevel(100);  // 外部給電
+    hid.setReportMap(reportMap, sizeof reportMap);
+    volumeReport_ = hid.getInputReport(1);
+    volumeReport_->setValue(zeros, 1);
+    volumeReport_->setCallbacks(&g_volumeCallbacks);
 
     NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
-    advertising->setName(name_);
-    advertising->addServiceUUID(service->getUUID());
     advertising->enableScanResponse(true);
+    advertising->addServiceUUID(service->getUUID());
+    advertising->addServiceUUID(NimBLEUUID(static_cast<uint16_t>(0x1812)));
+    advertising->setAppearance(GENERIC_HID);
+    advertising->setName(name_);  // 名前だけスキャン応答へ
     advertising->start();
 }
 
@@ -113,12 +138,19 @@ bool BleTransport::pairOpen(uint32_t nowMillis) const {
     return windowOpen_ && (nowMillis - windowStartMillis_) < kPairWindowMs;
 }
 
-void BleTransport::pushEvent(BleEvent::Kind kind, const uint8_t* data, size_t len) {
+void BleTransport::pushEvent(BleEvent::Kind kind, const uint8_t* data, size_t len, uint16_t from) {
     BleEvent event{};
     event.kind = kind;
     event.len = static_cast<uint8_t>(len > sizeof event.data ? sizeof event.data + 1 : len);  // 21 = 長すぎ（復号で拒否）
     if (data != nullptr && len > 0) std::memcpy(event.data, data, len > sizeof event.data ? sizeof event.data : len);
     portENTER_CRITICAL(&mux_);
+    if (kind == BleEvent::Kind::CommandWrite && isVolumePacket(data, len)) {
+        if (from != peer_.handle || !peer_.subscribed) {
+            portEXIT_CRITICAL(&mux_);
+            return;
+        }
+        event.peer = peer_;
+    }
     const size_t next = (head_ + 1) % kQueueSize;
     if (next == tail_) {
         tail_ = (tail_ + 1) % kQueueSize;  // あふれは最古を捨てて数える
@@ -150,11 +182,17 @@ void BleTransport::onPeerConnected(NimBLEConnInfo& connInfo) {
     // 窓が閉じているときは、ボンド済みでない central を接続直後に切る（設計書 §4.6、R2）
     const bool known = NimBLEDevice::isBonded(connInfo.getIdAddress()) || NimBLEDevice::isBonded(connInfo.getAddress());
     if (!known && !pairOpen(millis())) {
+        portENTER_CRITICAL(&mux_);
+        peer_.disconnect();  // Drop any early subscription before the rejected handle can be reused.
+        portEXIT_CRITICAL(&mux_);
         server_->disconnect(handle);
         return;
     }
     knownAtConnect_ = known;
     acceptedHandle_ = handle;
+    portENTER_CRITICAL(&mux_);
+    peer_.connect(handle);
+    portEXIT_CRITICAL(&mux_);
     server_->updateConnParams(handle, 12, 24, 0, 400);  // 15〜30 ms、監視 4 s
     pushEvent(BleEvent::Kind::LinkUp, nullptr, 0);
 }
@@ -162,9 +200,15 @@ void BleTransport::onPeerConnected(NimBLEConnInfo& connInfo) {
 void BleTransport::onPeerDisconnected(NimBLEConnInfo& connInfo) {
     if (connInfo.getConnHandle() == acceptedHandle_) {
         acceptedHandle_ = 0xFFFF;
+        portENTER_CRITICAL(&mux_);
+        peer_.disconnect();
+        portEXIT_CRITICAL(&mux_);
         pushEvent(BleEvent::Kind::LinkDown, nullptr, 0);
         NimBLEDevice::startAdvertising();
     } else if (acceptedHandle_ == 0xFFFF) {
+        portENTER_CRITICAL(&mux_);
+        peer_.disconnect();
+        portEXIT_CRITICAL(&mux_);
         NimBLEDevice::startAdvertising();  // 拒否した相手の切断。受け入れ中の相手がいなければ再開
     }
 }
@@ -182,10 +226,76 @@ void BleTransport::onPeerAuthenticated(NimBLEConnInfo& connInfo) {
     }
 }
 
+void BleTransport::onVolumeSubscription(uint16_t handle, bool enabled) {
+    portENTER_CRITICAL(&mux_);
+    peer_.subscribe(handle, enabled);
+    portEXIT_CRITICAL(&mux_);
+}
+
+VolumePeer BleTransport::currentPeer() {
+    portENTER_CRITICAL(&mux_);
+    const VolumePeer snapshot = peer_;
+    portEXIT_CRITICAL(&mux_);
+    return snapshot;
+}
+
+bool BleTransport::canNotify(const VolumePeer& request) {
+    if (!request.subscribed || request.handle != acceptedHandle_) return false;
+    const auto info = server_->getPeerInfoByHandle(request.handle);
+    return currentPeer().accepts(request, info.isEncrypted(), info.isBonded());
+}
+
+bool BleTransport::volumeReady() {
+    return volumeKey_.ready() && canNotify(currentPeer());
+}
+
+bool BleTransport::sendVolumeKey(uint8_t direction, uint32_t nowMillis) {
+    if (!volumeKey_.ready()) return false;
+    keyPeer_ = currentPeer();
+    return volumeKey_.press(direction, nowMillis);
+}
+
+bool BleTransport::send(uint8_t bits) {
+    return canNotify(keyPeer_) && volumeReport_->notify(&bits, 1, keyPeer_.handle);
+}
+
+bool BleTransport::reachable() {
+    return canNotify(keyPeer_);
+}
+
+void BleTransport::disconnect() {
+    const auto current = currentPeer();
+    disconnectPending_ = current.connection == keyPeer_.connection && !server_->disconnect(keyPeer_.handle);
+}
+
+// 購読解除・切断の通知をキューあふれで失っても、古い押下を新しい接続へ流さない。
+void BleTransport::tickVolume(uint32_t nowMillis) {
+    if (volumeKey_.ready()) return;
+    if (currentPeer().connection != keyPeer_.connection) {
+        volumeKey_.reset();
+        disconnectPending_ = false;
+    } else if (disconnectPending_) {
+        disconnect();
+    } else {
+        volumeKey_.tick(nowMillis);
+        if (!volumeKey_.ready()) return;
+        portENTER_CRITICAL(&mux_);
+        peer_.released();
+        portEXIT_CRITICAL(&mux_);
+    }
+}
+
 void BleTransport::handleEvent(const BleEvent& event, uint32_t nowMillis) {
     switch (event.kind) {
         case BleEvent::Kind::CommandWrite: {
             const DecodeResult result = decodeCommand(event.data, event.len);
+            if (isVolumePacket(event.data, event.len)) {
+                if (result.ok && volumeKey_.ready()) {
+                    keyPeer_ = event.peer;
+                    volumeKey_.press(result.command.volume, nowMillis);
+                }
+                break;
+            }
             if (result.ok) {
                 supervisor_->onCommand(result.command, nowMillis);
             } else {
@@ -248,8 +358,9 @@ void BleTransport::publishStatus(const Status& status, bool changed, uint32_t no
     encodeStatus(status, lastStatus_);
     // Read は READ_ENC で守られるが Notify は NimBLE が暗号化の有無を見ずに送る（実機で確認: 未ペアの
     // central に届いた）。暗号化済みの接続にだけ送り、Read と同じ条件にそろえる
-    if (!server_->getPeerInfoByHandle(acceptedHandle_).isEncrypted()) return;
-    statusChar_->notify(lastStatus_, sizeof lastStatus_);
+    const uint16_t handle = acceptedHandle_;
+    if (handle == 0xffff || !server_->getPeerInfoByHandle(handle).isEncrypted()) return;
+    statusChar_->notify(lastStatus_, sizeof lastStatus_, handle);
 }
 
 void BleTransport::clearBonds() {

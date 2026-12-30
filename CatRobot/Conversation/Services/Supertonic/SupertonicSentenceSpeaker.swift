@@ -70,6 +70,10 @@ final class SupertonicSentenceSpeaker: SentenceSpeechSpeaking {
                 var current = try await nextPrepared(channel, voice: selected)
                 while let ready = current {
                     try Task.checkCancellation()
+                    if ready.sentence.isProvisional, await channel.draftsDiscarded {
+                        current = try await nextPrepared(channel, voice: selected)
+                        continue
+                    }
                     onInput?(ready.sentence.original, ready.spoken)
                     let events = try await player.play(ready.pcm)
                     if prefetch {

@@ -21,7 +21,7 @@ final class SentenceReplyPlayback {
             let final = try await withThrowingTaskGroup(of: String?.self) { group in
                 group.addTask {
                     do {
-                        let final = try await self.produce(prompt, snapshots.continuation, trace, onUpdate)
+                        let final = try await self.produce(prompt, snapshots.continuation, channel, trace, onUpdate)
                         snapshots.continuation.finish()
                         return final
                     } catch {
@@ -64,17 +64,19 @@ final class SentenceReplyPlayback {
             throw failure?.outcome == .speechFailure ? ConversationServiceError.speechSynthesisFailed : .modelGenerationFailed
         }
     }
-    private func produce(_ prompt: String, _ snapshots: AsyncThrowingStream<ReplyDraft, Error>.Continuation, _ trace: ReplyTrace?,
+    private func produce(_ prompt: String, _ snapshots: AsyncThrowingStream<ReplyDraft, Error>.Continuation,
+                         _ channel: SpeechSentenceChannel, _ trace: ReplyTrace?,
                          _ onUpdate: @MainActor @Sendable (ReplyPlaybackUpdate) -> Void) async throws -> String {
         var final = ""
-        func receive(_ draft: ReplyDraft) throws {
+        func receive(_ draft: ReplyDraft) async throws {
             try Task.checkCancellation()
             let text: String
             switch draft {
             case .provisional(_, let value):
                 guard value.count <= 2000 else { return }
                 text = value
-            case .confirmed(let value):
+            case .confirmed(let value), .replacement(let value):
+                if case .replacement = draft { await channel.discardDrafts() }
                 guard value.count <= 2000 else { throw ConversationServiceError.inputTooLong }
                 final = value
                 text = value
@@ -83,10 +85,10 @@ final class SentenceReplyPlayback {
             snapshots.yield(draft)
         }
         if let drafts = try await reply.streamReplyDrafts(to: prompt) {
-            for try await draft in drafts { try receive(draft) }
+            for try await draft in drafts { try await receive(draft) }
         } else {
             let stream = try await reply.streamReply(to: prompt)
-            for try await snapshot in stream { try receive(.confirmed(snapshot)) }
+            for try await snapshot in stream { try await receive(.confirmed(snapshot)) }
         }
         try Task.checkCancellation()
         guard !final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ConversationServiceError.modelGenerationFailed }
@@ -106,6 +108,7 @@ final class SentenceReplyPlayback {
         var candidateKey: String?
         var early = ProvisionalReplySpeech()
         var heardDraft = false
+        var replacingDrafts = false
         do {
             for try await draft in snapshots {
                 try Task.checkCancellation()
@@ -113,9 +116,10 @@ final class SentenceReplyPlayback {
                 switch draft {
                 case .provisional(let segment, let text):
                     heardDraft = true
-                    try await commit(early.receive(segment: segment, text: text), to: channel, trace: trace)
+                    try await commit(early.receive(segment: segment, text: text), to: channel, trace: trace, provisional: true)
                     continue
-                case .confirmed(let text):
+                case .confirmed(let text), .replacement(let text):
+                    if case .replacement = draft { replacingDrafts = true }
                     final = text
                     guard !heardDraft else { continue }
                     snapshot = text
@@ -149,7 +153,7 @@ final class SentenceReplyPlayback {
             await pending?.value
             try Task.checkCancellation()
             if heardDraft {
-                try await commit(early.reconcile(final), to: channel, trace: trace)
+                try await commit(early.reconcile(final, replacingDrafts: replacingDrafts), to: channel, trace: trace)
             } else {
                 try await commit(buffer.receive(final, final: true), to: channel, trace: trace)
             }
@@ -160,8 +164,10 @@ final class SentenceReplyPlayback {
             throw error
         }
     }
-    private func commit(_ sentences: [SpeechSentence], to channel: SpeechSentenceChannel, trace: ReplyTrace?) async throws {
-        for sentence in sentences {
+    private func commit(_ sentences: [SpeechSentence], to channel: SpeechSentenceChannel,
+                        trace: ReplyTrace?, provisional: Bool = false) async throws {
+        for var sentence in sentences {
+            sentence.isProvisional = provisional
             trace?.mark(.firstSentence)
             trace?.mark(.speechEnqueued, part: sentence.ordinal == 0 ? .first : .remainder, sentenceOrdinal: sentence.ordinal)
             try await channel.send(sentence)

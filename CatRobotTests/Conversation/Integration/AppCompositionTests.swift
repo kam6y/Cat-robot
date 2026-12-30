@@ -3,6 +3,72 @@ import XCTest
 
 @MainActor
 final class AppCompositionTests: XCTestCase {
+    func testVoiceVolumeUsesTheLiveLinkAndHandlesAnUnavailableRobot() async throws {
+        let defaults = UserDefaults(suiteName: "volume-\(UUID())")!
+        let keys = HermesKeyStoresFake()
+        let step = AppleAudioSessionController().outputVolume >= 0.5 ? -1 : 1
+        let result = "CAROT_ACTIONS\n{\"volume\":{\"steps\":\(step)}}\nこれくらいでどうかな？"
+        let server = FakeHermesServer(runs: [hermesAccepted("r"), hermesAccepted("s"), hermesAccepted("t")],
+                                      polls: ["r": [hermesRun("r", "completed", output: result)],
+                                              "s": [hermesRun("s", "completed", output: result)],
+                                              "t": [.gated("final", hermesRun("t", "completed", output: result))]])
+        let settings = HermesConnectionSettings(defaults: defaults, credentials: { keys.store(for: $0) }, transport: server)
+        let transport = FakeRobotTransport()
+        let composition = ConversationComposition.live(connectionSettings: settings, sessionRecords: InMemoryHermesSessionRecordStore(),
+                                                        robotTransport: transport, robotPreferences: RobotPreferences(defaults: defaults))
+        try await settings.save(endpointText: "https://hermes.test:8443", apiKey: "client-key")
+        let reply = composition.dependencies.reply
+        let stream = try await ReplyInputContext.$isVoice.withValue(true) { try await reply.streamReply(to: "上げて") }
+        var text = ""
+        for try await value in stream { text = value }
+        XCTAssertTrue(text.contains("リモコン"))
+        XCTAssertTrue(transport.commands.isEmpty)
+        XCTAssertEqual(transport.starts, 0)
+
+        let link = composition.robotLink
+        let device = RobotDevice(id: UUID(), name: "CaRot-test", rssi: nil)
+        transport.knownDevices[device.id] = device
+        link.start()
+        transport.emit(.bluetooth(state: .poweredOn))
+        link.select(device)
+        await robotDrain()
+        func prepare() async throws {
+            let id = try XCTUnwrap(transport.attempts.last?.attempt)
+            transport.emit(.gattReady(attempt: id))
+            transport.emit(.value(attempt: id, characteristic: .info, data: Data([1, 0, 4, 0, 1, 6, 0, 0])))
+            transport.emit(.value(attempt: id, characteristic: .status, data: robotStatusBytes(robotStatus(flags: [.link, .volumeReady]))))
+            transport.emit(.notifyReady(attempt: id))
+            transport.emit(.value(attempt: id, characteristic: .calibration, data: Data([0, 0, 0, 0, 2, 1])))
+            transport.emit(.value(attempt: id, characteristic: .limits, data: Data([0xB0, 4, 0xE8, 3, 0x58, 2, 0x2C, 1])))
+            await robotDrain()
+        }
+        try await prepare()
+        let connected = try await ReplyInputContext.$isVoice.withValue(true) { try await reply.streamReply(to: "変えて") }
+        for try await value in connected { text = value }
+        XCTAssertTrue(text.contains("確認できなかった"))
+        XCTAssertEqual(transport.commands.filter { $0 == .volume(step > 0 ? .up : .down) }.count, 1)
+
+        let turn = MotionTurnID()
+        composition.dependencies.replyTurnObserver.beginTurn(turn)
+        let delayed = try await MotionTurnContext.$current.withValue(turn) {
+            try await ReplyInputContext.$isVoice.withValue(true) { try await reply.streamReply(to: "もう一段お願い") }
+        }
+        await server.waitUntilBlocked("final")
+        let old = try XCTUnwrap(transport.attempts.last?.attempt)
+        transport.emit(.disconnected(attempt: old, reason: .disconnected))
+        await robotDrain()
+        link.select(device)
+        await robotDrain()
+        XCTAssertNotEqual(old, transport.attempts.last?.attempt)
+        try await prepare()
+        XCTAssertEqual(link.snapshot.state, .connected)
+        await server.release("final")
+        for try await value in delayed { text = value }
+        XCTAssertTrue(text.contains("リモコン"))
+        XCTAssertEqual(transport.commands.filter { $0 == .volume(step > 0 ? .up : .down) }.count, 1)
+        await composition.dependencies.serviceTeardown()
+    }
+
     func testLiveReplyShowsHermesExpressionBeforeSpeechAndKeepsSpeakingWithADisconnectedNeck() async throws {
         let defaults = UserDefaults(suiteName: "composition-device-\(UUID().uuidString)")!
         let keys = HermesKeyStoresFake()

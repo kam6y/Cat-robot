@@ -16,6 +16,7 @@ enum class CommandType : uint8_t {
     SetLimits = 0x08,
     Ping = 0x09,
     GestureAt = 0x0A,
+    Volume = 0x0B,
 };
 
 enum class GestureId : uint8_t {
@@ -75,6 +76,7 @@ struct Command {
         SaveCalCmd saveCal;
         SetLimitsCmd setLimits;
         PingCmd ping;
+        uint8_t volume;  // 1=上げる、2=下げる
     };
 };
 
@@ -87,6 +89,7 @@ enum class DecodeError : uint8_t {
     BadTorqueValue,
     NegativeAngleLimit,
     BadSaveReq,
+    BadVolumeValue,
 };
 
 struct DecodeResult {
@@ -97,6 +100,8 @@ struct DecodeResult {
 
 // Command 特性に書かれたバイト列を復号する。拒否の順序は 空 → 種別 → 長さ → 値。
 DecodeResult decodeCommand(const uint8_t* data, size_t len);
+// 音量命令か（値や長さが不正なものも含む）。Supervisor に渡さず、首の拒否数にも数えないために使う。
+bool isVolumePacket(const uint8_t* data, size_t len);
 
 namespace StatusFlags {
 constexpr uint16_t Link = 1u << 0;
@@ -110,6 +115,7 @@ constexpr uint16_t Rejected = 1u << 7;
 constexpr uint16_t Returning = 1u << 8;
 constexpr uint16_t PairOpen = 1u << 9;
 constexpr uint16_t SaveError = 1u << 10;
+constexpr uint16_t VolumeReady = 1u << 11;
 }  // namespace StatusFlags
 
 enum class SupervisorState : uint8_t {
@@ -158,6 +164,7 @@ bool decodeLimitsWrite(const uint8_t* data, size_t len, SetLimitsCmd& out);
 
 namespace InfoCapabilities {
 constexpr uint8_t AnchoredGesture = 1u << 1;
+constexpr uint8_t Volume = 1u << 2;
 }
 
 struct InfoData {

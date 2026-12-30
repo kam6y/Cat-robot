@@ -33,6 +33,7 @@ size_t expectedLength(uint8_t type) {
         case CommandType::SaveCal: return 2;
         case CommandType::SetLimits: return 9;
         case CommandType::Ping: return 2;
+        case CommandType::Volume: return 2;
     }
     return 0;
 }
@@ -110,8 +111,18 @@ DecodeResult decodeCommand(const uint8_t* data, size_t len) {
         case CommandType::Ping:
             r.command.ping.seq = data[1];
             break;
+        case CommandType::Volume:
+            if (data[1] < 1 || data[1] > 2) {
+                return fail(DecodeError::BadVolumeValue);
+            }
+            r.command.volume = data[1];
+            break;
     }
     return r;
+}
+
+bool isVolumePacket(const uint8_t* data, size_t len) {
+    return data != nullptr && len > 0 && data[0] == static_cast<uint8_t>(CommandType::Volume);
 }
 
 void encodeStatus(const Status& status, uint8_t* out12) {

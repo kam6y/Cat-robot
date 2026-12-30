@@ -118,6 +118,7 @@ const char* decodeErrorName(DecodeError e) {
         case DecodeError::BadTorqueValue: return "BAD_TORQUE_VALUE";
         case DecodeError::NegativeAngleLimit: return "NEGATIVE_ANGLE_LIMIT";
         case DecodeError::BadSaveReq: return "BAD_SAVE_REQ";
+        case DecodeError::BadVolumeValue: return "BAD_VOLUME_VALUE";
     }
     return "UNKNOWN_ERROR";
 }

@@ -4,6 +4,127 @@ import XCTest
 
 /// 通常会話の Hermes adapter。fake の Hermes API で、送るもの・採用する出力・取消・session の継続を確かめる。
 final class HermesConversationServiceTests: XCTestCase {
+    private static let quieter = "CAROT_ACTIONS\n" + #"{"volume":{"steps":-2}}"# + "\nこれくらいでどうかな？"
+
+    func testNoVolumeWhileStreaming() async throws {
+        let gate = ConversationTestGate()
+        let device = DeviceActionRecorder(.init(volume: .changed), gate: gate)
+        let early = Self.quieter.replacingOccurrences(of: "-2", with: "3")
+        let (server, service) = streamedTurn(early, cut: 22, final: Self.quieter, device: device)
+        let output = try await ReplyInputContext.$isVoice.withValue(true) {
+            try await service.streamReplyDrafts(to: "少し小さくして")
+        }
+        let drafts = try XCTUnwrap(output)
+        let log = DraftLog()
+        let reader = Task { for try await draft in drafts { await log.append(draft) } }
+        await server.waitUntilBlocked("first-final")
+        await robotDrain()
+        let before = await device.plans
+        XCTAssertTrue(before.isEmpty)
+        await server.release("first-final")
+        let started = await pollUntil { await device.plans.count > 0 }
+        let unsaid = await log.drafts
+        XCTAssertTrue(started)
+        XCTAssertTrue(unsaid.isEmpty)
+        await gate.open()
+        try await reader.value
+        let plans = await device.plans
+        let heard = await log.drafts
+        let posts = await server.runPosts
+        XCTAssertEqual(plans.compactMap(\.volume), [.steps(-2)])
+        XCTAssertEqual(heard, [.confirmed("これくらいでどうかな？")])
+        XCTAssertEqual(posts.count, 1)
+        XCTAssertEqual(posts.first?.jsonObject?["instructions"] as? String, HermesConversationInstructions.voiceDevicePersona)
+    }
+
+    func testTypedInputAndHistoryNeverPress() async throws {
+        let device = DeviceActionRecorder(.init(volume: .changed))
+        let server = FakeHermesServer(runs: [hermesAccepted("r")],
+                                      polls: ["r": [hermesRun("r", "completed", output: Self.quieter)]])
+        let answer = try await collectReplies(try await makeService(server, device: device).streamReply(to: "下げて"))
+        XCTAssertTrue(answer.last?.contains("声で") == true)
+        let posts = await server.runPosts
+        XCTAssertEqual(posts.first?.jsonObject?["instructions"] as? String, HermesConversationInstructions.devicePersona)
+        let history = try storedHistory([["role": "user", "content": "下げて"], ["role": "assistant", "content": Self.quieter]])
+        let saved = makeService(FakeHermesServer(history: [history]), records: continued(), device: device)
+        let transcript = try await saved.transcript()
+        XCTAssertEqual(transcript.last, .init(speaker: .cat, text: "これくらいでどうかな？"))
+        let plans = await device.plans
+        XCTAssertTrue(plans.isEmpty)
+    }
+
+    func testVoiceConfirmsOnlyObservedChangesAndNeverRepeatsAPost() async throws {
+        for result: VolumeResult? in [.changed, .atLimit, .alreadyNear, .unavailable, .unconfirmed, nil] {
+            let device = DeviceActionRecorder(.init(volume: result))
+            let server = FakeHermesServer(runs: [hermesAccepted("r")],
+                                          polls: ["r": [hermesRun("r", "completed", output: Self.quieter)]])
+            let service = makeService(server, device: device)
+            let answer = try await ReplyInputContext.$isVoice.withValue(true) {
+                try await collectReplies(try await service.streamReply(to: "下げて"))
+            }
+            let plans = await device.plans
+            let posts = await server.runPosts
+            XCTAssertEqual(answer.count, 1)
+            XCTAssertEqual(answer.last == "これくらいでどうかな？", result == .changed)
+            XCTAssertEqual(plans.compactMap(\.volume), [.steps(-2)])
+            XCTAssertEqual(posts.count, 1)
+        }
+    }
+
+    func testAProvisionalOrdinaryAnswerPreventsALateVolumeAction() async throws {
+        let device = DeviceActionRecorder(.init(volume: .changed))
+        let (server, service) = streamedTurn("おはよう。", cut: 2, final: Self.quieter, device: device)
+        let output = try await ReplyInputContext.$isVoice.withValue(true) {
+            try await service.streamReplyDrafts(to: "おはよう")
+        }
+        let drafts = try XCTUnwrap(output)
+        let log = DraftLog()
+        let reader = Task { for try await draft in drafts { await log.append(draft) } }
+        await server.waitUntilBlocked("first-final")
+        let spoke = await pollUntil { await !log.drafts.isEmpty }
+        XCTAssertTrue(spoke)
+        await server.release("first-final")
+        try await reader.value
+        let heard = await log.drafts
+        let plans = await device.plans
+        XCTAssertFalse(heard.contains(.confirmed("これくらいでどうかな？")))
+        XCTAssertEqual(heard.last, .replacement("音量はそのままだよ。もう一度頼んでくれる？"))
+        XCTAssertTrue(plans.isEmpty)
+    }
+
+    func testRepeatedSegmentsOnlyAdjustOnce() async throws {
+        let events = Self.streamed(Self.quieter, cut: 8)
+            + [#"data: {"event":"message.interim","run_id":"run-1"}"#]
+            + Self.streamed(Self.quieter, cut: 29)
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1")],
+            polls: ["run-1": [hermesRun("run-1", "completed", output: Self.quieter)]],
+            events: ["run-1": .lines(events, holdOpen: true)])
+        let device = DeviceActionRecorder(.init(volume: .changed))
+        let service = makeService(server, device: device)
+        let response = try await ReplyInputContext.$isVoice.withValue(true) {
+            try await collectReplies(try await service.streamReply(to: "二段下げて"))
+        }
+        XCTAssertEqual(response, ["これくらいでどうかな？"])
+        let plans = await device.plans
+        XCTAssertEqual(plans.compactMap(\.volume), [.steps(-2)])
+    }
+
+    func testCameraTakesPrecedenceOverVolume() async throws {
+        let both = "CAROT_ACTIONS\n" + #"{"volume":{"steps":1},"look":true}"#
+        let device = DeviceActionRecorder(.init(cameraMessage: "撮影できません。"))
+        let server = FakeHermesServer(runs: [hermesAccepted("r"), hermesAccepted("p")],
+            polls: ["r": [hermesRun("r", "completed", output: both)],
+                    "p": [hermesRun("p", "completed", output: "今は見えないよ。")]])
+        let service = makeService(server, device: device)
+        let answer = try await ReplyInputContext.$isVoice.withValue(true) {
+            try await collectReplies(try await service.streamReply(to: "見て"))
+        }
+        XCTAssertEqual(answer, ["今は見えないよ。"])
+        let plans = await device.plans
+        XCTAssertEqual(plans.count, 1)
+        XCTAssertNil(plans.first?.volume)
+        XCTAssertEqual(plans.first?.look, true)
+    }
     private let connection = HermesConnection(endpoint: URL(string: "https://hermes.test:8443/")!,
                                               credential: HermesCredential(apiKey: "client-key"))
     private let otherConnection = HermesConnection(endpoint: URL(string: "https://other.test/")!,

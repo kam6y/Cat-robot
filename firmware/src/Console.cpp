@@ -61,6 +61,14 @@ void Console::handleCommand(const Command& command, uint32_t nowMillis) {
         }
         return;
     }
+    if (command.type == CommandType::Volume) {
+#ifdef CATNECK_NO_PWM
+        serial_.println(ble_.sendVolumeKey(command.volume, nowMillis) ? "OK" : "ERR VOLUME_NOT_READY");
+#else
+        serial_.println("ERR BRINGUP_ONLY");
+#endif
+        return;
+    }
     if (command.type == CommandType::SaveCal) {
         Command filled = command;
         if (filled.saveCal.req == 0) {
@@ -131,7 +139,9 @@ void Console::handleAction(const ParsedLine& parsed, uint32_t nowMillis) {
 
 void Console::printStatus() {
     char out[96];
-    formatStatusLine(supervisor_.status(), out, sizeof out);
+    Status status = supervisor_.status();
+    if (ble_.volumeReady()) status.flags |= StatusFlags::VolumeReady;
+    formatStatusLine(status, out, sizeof out);
     serial_.println(out);
 }
 
