@@ -81,6 +81,15 @@ final class VoiceTurnLatencyRecorder {
         latency.noteASRActivity(at: now(), for: active.token)
     }
 
+    func record(_ update: ReplyPlaybackUpdate, generation: UInt64, turnID: UInt64) {
+        switch update {
+        case .caption(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
+            recordFirstCaption(generation: generation, turnID: turnID)
+        case .speechStarted:
+            recordSpeechStarted(generation: generation, turnID: turnID)
+        default: break
+        }
+    }
 
     func recordFirstCaption(generation: UInt64, turnID: UInt64) {
         guard let active = matching(generation: generation, turnID: turnID) else { return }

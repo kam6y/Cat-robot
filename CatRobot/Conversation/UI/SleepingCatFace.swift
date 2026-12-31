@@ -18,15 +18,39 @@ struct SleepingCatFace: View {
         var lineWidth: CGFloat?
     }
 
+    /// 形と塗りの範囲は枠のサイズに依存しない。各表示形式で最初の一度だけ計算する。
+    @MainActor private struct Artwork {
+        let parts: [Part]
+        let bounds: CGRect
+
+        init(_ detail: Detail) {
+            parts = SleepingCatFace.parts(detail)
+            let aspect = CGFloat(CatFaceGeometry.aspectRatio)
+            bounds = parts.reduce(CGRect.null) { result, part in
+                let box = part.path.bounds, line = (part.lineWidth ?? 0) / 2
+                return result.union(CGRect(x: box.minX * aspect, y: box.minY,
+                                           width: box.width * aspect, height: box.height).insetBy(dx: -line, dy: -line))
+            }
+        }
+
+        func canvas(in size: CGSize) -> CGRect {
+            let height = 0.97 * min(size.width / bounds.width, size.height / bounds.height)
+            return CGRect(x: size.width / 2 - bounds.midX * height, y: size.height / 2 - bounds.midY * height,
+                          width: CGFloat(CatFaceGeometry.aspectRatio) * height, height: height)
+        }
+    }
+
+    private static let full = Artwork(.full)
+    private static let compact = Artwork(.compact)
     let detail: Detail
 
     var body: some View {
-        let parts = Self.parts(detail)
+        let artwork = detail == .full ? Self.full : Self.compact
         GeometryReader { proxy in
-            let canvas = Self.canvas(for: parts, in: proxy.size)
+            let canvas = artwork.canvas(in: proxy.size)
             ZStack {
-                ForEach(parts.indices, id: \.self) { index in
-                    let part = parts[index], path = part.path.path(in: canvas)
+                ForEach(artwork.parts.indices, id: \.self) { index in
+                    let part = artwork.parts[index], path = part.path.path(in: canvas)
                     if let lineWidth = part.lineWidth {
                         path.stroke(part.color, style: StrokeStyle(lineWidth: lineWidth * canvas.height,
                                                                    lineCap: .round, lineJoin: .round))
@@ -58,18 +82,5 @@ struct SleepingCatFace: View {
             }.map { Part(path: $0, color: Palette.cream) }
         }
         return parts + CatFaceGeometry.sleepMarks().map { Part(path: $0, color: Palette.sleepMark) }
-    }
-
-    /// 描く部品だけが枠の中央にちょうど収まる、16:9 のキャンバスの位置と大きさ。
-    private static func canvas(for parts: [Part], in size: CGSize) -> CGRect {
-        let aspect = CGFloat(CatFaceGeometry.aspectRatio)
-        let drawn = parts.reduce(CGRect.null) { result, part in
-            let bounds = part.path.bounds, line = (part.lineWidth ?? 0) / 2
-            return result.union(CGRect(x: bounds.minX * aspect, y: bounds.minY,
-                                       width: bounds.width * aspect, height: bounds.height).insetBy(dx: -line, dy: -line))
-        }
-        let height = 0.97 * min(size.width / drawn.width, size.height / drawn.height)
-        return CGRect(x: size.width / 2 - drawn.midX * height, y: size.height / 2 - drawn.midY * height,
-                      width: aspect * height, height: height)
     }
 }

@@ -15,7 +15,9 @@ struct ConversationView: View {
     let actions: ConversationActions
     var isOpeningVoiceSettings = false
     var isFaceLifeVisible = true
-    @State private var faceLife = CatFaceLifeRunner()
+    var faceLifeOverride: CatFaceLifeRunner?
+    @State private var defaultFaceLife = CatFaceLifeRunner()
+    private var faceLife: CatFaceLifeRunner { faceLifeOverride ?? defaultFaceLife }
     @State private var lifeAppearance: CatFaceAppearance?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion

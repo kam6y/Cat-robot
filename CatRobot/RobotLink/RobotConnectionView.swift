@@ -113,7 +113,7 @@ struct RobotConnectionView: View {
     }
     private var angles: String {
         guard let status = model.snapshot.status else { return "—" }
-        return String(format: "左右 %.1f° / 上下 %.1f°", Double(status.yawDeci) / 10, Double(status.pitchDeci) / 10)
+        return String(format: "左右 %.1f° / 上下 %.1f°", status.yawDegrees, status.pitchDegrees)
     }
     private var firmwareState: String {
         guard let status = model.snapshot.status else { return "—" }

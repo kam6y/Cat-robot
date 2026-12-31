@@ -3,14 +3,6 @@ import CoreMedia
 import Foundation
 import Speech
 
-protocol SpeechAudioConverting: AnyObject {
-    func convert(
-        _ buffer: AVAudioPCMBuffer,
-        at time: AVAudioTime?
-    ) throws -> [AnalyzerInput]
-    func flush() throws -> [AnalyzerInput]
-}
-
 struct SpeechAudioConversionOutcome {
     let status: AVAudioConverterOutputStatus
     let error: NSError?
@@ -25,7 +17,7 @@ protocol SpeechAudioConverterBackend: AnyObject {
     func reset()
 }
 
-final class SpeechAudioConverter: SpeechAudioConverting {
+final class SpeechAudioConverter {
     typealias BackendFactory = (
         _ sourceFormat: AVAudioFormat,
         _ analyzerFormat: AVAudioFormat
@@ -108,23 +100,14 @@ final class SpeechAudioConverter: SpeechAudioConverting {
         var outputs: [AnalyzerInput] = []
         var pendingInput: AVAudioPCMBuffer? = buffer
         while true {
-            guard let outputBuffer = AVAudioPCMBuffer(
-                pcmFormat: analyzerFormat,
-                frameCapacity: outputCapacity
-            ) else {
-                throw ConversationServiceError.speechCaptureFailed
-            }
-            let outcome = backend.convert(
-                into: outputBuffer,
+            let (status, outputBuffer) = try nextOutput(
+                from: backend,
                 inputBuffer: pendingInput,
                 exhaustedStatus: .noDataNow
             )
             pendingInput = nil
-            guard outcome.error == nil, outcome.status != .error else {
-                throw ConversationServiceError.speechCaptureFailed
-            }
 
-            switch outcome.status {
+            switch status {
             case .haveData:
                 guard outputBuffer.frameLength > 0 else { return outputs }
                 outputs.append(makeAnalyzerInput(from: outputBuffer))
@@ -154,22 +137,13 @@ final class SpeechAudioConverter: SpeechAudioConverting {
 
         var outputs: [AnalyzerInput] = []
         while true {
-            guard let outputBuffer = AVAudioPCMBuffer(
-                pcmFormat: analyzerFormat,
-                frameCapacity: outputCapacity
-            ) else {
-                throw ConversationServiceError.speechCaptureFailed
-            }
-            let outcome = backend.convert(
-                into: outputBuffer,
+            let (status, outputBuffer) = try nextOutput(
+                from: backend,
                 inputBuffer: nil,
                 exhaustedStatus: .endOfStream
             )
-            guard outcome.error == nil, outcome.status != .error else {
-                throw ConversationServiceError.speechCaptureFailed
-            }
 
-            switch outcome.status {
+            switch status {
             case .haveData, .inputRanDry:
                 guard outputBuffer.frameLength > 0 else { return outputs }
                 outputs.append(makeAnalyzerInput(from: outputBuffer))
@@ -181,6 +155,28 @@ final class SpeechAudioConverter: SpeechAudioConverting {
                 throw ConversationServiceError.speechCaptureFailed
             }
         }
+    }
+
+    private func nextOutput(
+        from backend: any SpeechAudioConverterBackend,
+        inputBuffer: AVAudioPCMBuffer?,
+        exhaustedStatus: AVAudioConverterInputStatus
+    ) throws -> (AVAudioConverterOutputStatus, AVAudioPCMBuffer) {
+        guard let outputBuffer = AVAudioPCMBuffer(
+            pcmFormat: analyzerFormat,
+            frameCapacity: outputCapacity
+        ) else {
+            throw ConversationServiceError.speechCaptureFailed
+        }
+        let outcome = backend.convert(
+            into: outputBuffer,
+            inputBuffer: inputBuffer,
+            exhaustedStatus: exhaustedStatus
+        )
+        guard outcome.error == nil, outcome.status != .error else {
+            throw ConversationServiceError.speechCaptureFailed
+        }
+        return (outcome.status, outputBuffer)
     }
 
     private func makeAnalyzerInput(
@@ -269,7 +265,7 @@ private final class LiveSpeechAudioConverterBackend: SpeechAudioConverterBackend
         exhaustedStatus: AVAudioConverterInputStatus
     ) -> SpeechAudioConversionOutcome {
         var conversionError: NSError?
-        let inputState = ConverterInputState(
+        let inputState = AudioConverterInput(
             buffer: inputBuffer,
             exhaustedStatus: exhaustedStatus
         )
@@ -290,7 +286,8 @@ private final class LiveSpeechAudioConverterBackend: SpeechAudioConverterBackend
     }
 }
 
-private final class ConverterInputState: @unchecked Sendable {
+/// Supplies one buffer to AVAudioConverter, then reports `exhaustedStatus`.
+final class AudioConverterInput: @unchecked Sendable {
     private let buffer: AVAudioPCMBuffer?
     private let exhaustedStatus: AVAudioConverterInputStatus
     private var didSupplyBuffer = false

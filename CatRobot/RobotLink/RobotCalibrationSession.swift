@@ -204,16 +204,15 @@ final class RobotCalibrationSession {
         guard phase != .closed else { return }
         let abortingSave = phase == .saving || phase == .restoring
         if abortingSave {
-            _ = newOperation(cancelReads: false)
+            _ = newOperation(cancelsReads: false)
             phase = .failed(.cancelled)
         } else {
             _ = invalidatePreview()
-            if let directionToken { invalidateToken(directionToken) }
-            direction = UUID()
+            invalidateDirection()
         }
         let token = issueToken()
         try? await link.send(.stop, priority: .manualStop, token: token, expiresAt: clock.now + 0.3)
-        if abortingSave { for task in ioTasks.values { task.cancel() } }
+        if abortingSave { cancelReads() }
     }
 
     func cancel() {
@@ -253,11 +252,15 @@ final class RobotCalibrationSession {
     }
 
     private func beginDirection() -> (UUID, UUID) {
-        if let directionToken { invalidateToken(directionToken) }
-        direction = UUID()
+        invalidateDirection()
         let token = issueToken()
         directionToken = token
         return (direction, token)
+    }
+
+    private func invalidateDirection() {
+        if let directionToken { invalidateToken(directionToken) }
+        direction = UUID()
     }
 
     private func issueToken() -> UUID {
@@ -272,14 +275,18 @@ final class RobotCalibrationSession {
     }
 
     @discardableResult
-    private func newOperation(cancelReads: Bool = true) -> UUID {
+    private func newOperation(cancelsReads: Bool = true) -> UUID {
         operation = UUID()
         direction = UUID()
         for token in tokens { link.invalidate(token) }
         tokens.removeAll()
-        for id in Array(waiters.keys) { finishWaiter(id, result: .failure(RobotLinkFailure.cancelled)) }
-        if cancelReads { for task in ioTasks.values { task.cancel() } }
+        failWaiters(.cancelled)
+        if cancelsReads { cancelReads() }
         return operation
+    }
+
+    private func cancelReads() {
+        for task in ioTasks.values { task.cancel() }
     }
 
     private func invalidatePreview() -> Task<Void, Never>? {
@@ -322,15 +329,14 @@ final class RobotCalibrationSession {
             operation = UUID()
             _ = invalidatePreview()
             for token in tokens { link.invalidate(token) }
-            for task in ioTasks.values { task.cancel() }
-            for id in Array(waiters.keys) { finishWaiter(id, result: .failure(RobotLinkFailure.disconnected)) }
+            cancelReads()
+            failWaiters(.disconnected)
             phase = .failed(.disconnected)
             return
         }
         if snapshot.status?.flags.contains(.gesture) == true {
             _ = invalidatePreview()
-            if let directionToken { invalidateToken(directionToken) }
-            direction = UUID()
+            invalidateDirection()
         }
         for (id, waiter) in waiters where waiter.operation == operation && waiter.predicate(snapshot) {
             finishWaiter(id, result: .success(snapshot))
@@ -361,6 +367,10 @@ final class RobotCalibrationSession {
                 self?.finishWaiter(id, result: .failure(RobotLinkFailure.cancelled))
             }
         }
+    }
+
+    private func failWaiters(_ failure: RobotLinkFailure) {
+        for id in Array(waiters.keys) { finishWaiter(id, result: .failure(failure)) }
     }
 
     private func finishWaiter(_ id: UUID, result: Result<RobotLinkSnapshot, Error>) {

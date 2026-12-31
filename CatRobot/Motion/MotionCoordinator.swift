@@ -56,8 +56,16 @@ final class MotionCoordinator: RobotMotionControlling {
         var writtenAt: TimeInterval?
         var startedAt: TimeInterval?
     }
-    private enum AutoKind { case idle, yawn, acknowledgement, tracking, settling }
     private struct StrengthAttempt: Equatable { let connection: UUID; let strength: RobotMotionStrength }
+    /// One asynchronous operation. A replaced or cancelled operation finds another ticket and leaves the state alone.
+    private struct PendingOperation { let id: UUID; let task: Task<Void, Never> }
+    private struct AutomaticMotion { let kind: AutomaticMotionKind; let token: UUID; let task: Task<Void, Never> }
+    private struct StrengthUpdate {
+        let token: UUID
+        let task: Task<Void, Never>
+        var isReading = false
+        var wasCancelled = false
+    }
 
     private let link: any RobotLinkControlling
     private let clock: any RobotClock
@@ -73,11 +81,8 @@ final class MotionCoordinator: RobotMotionControlling {
     private var observer: Task<Void, Never>?
     private var timer: Task<Void, Never>?
     private var sending: Task<Void, Never>?
-    private var resynchronizationID: UUID?
-    private var resynchronizationTask: Task<Void, Never>?
-    private var autoTask: Task<Void, Never>?
-    private var autoToken: UUID?
-    private var autoKind: AutoKind?
+    private var resynchronization: PendingOperation?
+    private var automatic: AutomaticMotion?
     private var trackingState: RobotTrackingState = .disabled
     private var automaticOwnerConnection: UUID?
     private var automaticOwnerToken: UUID?
@@ -87,19 +92,12 @@ final class MotionCoordinator: RobotMotionControlling {
     private var lastTrackingAttemptAt = -TimeInterval.infinity
     private var trackingReturnIssued = false
     private var automaticMotionSuspended = false
-    private var strengthTask: Task<Void, Never>?
-    private var strengthToken: UUID?
-    private var strengthReading = false
-    private var strengthWasCancelled = false
+    private var strengthUpdate: StrengthUpdate?
     private var failedStrength: StrengthAttempt?
-    private var stopTask: Task<Void, Never>?
-    private var stopToken: UUID?
-    // A timer generation and a write ticket are independently invalidated by every new operation.
-    private var restGeneration = UUID()
+    private var stopping: PendingOperation?
     private var restSince: TimeInterval?
     private var powerOffIssued = false
-    private var powerOffTask: Task<Void, Never>?
-    private var powerOffTicket: UUID?
+    private var powerOff: PendingOperation?
 
     init(link: any RobotLinkControlling, clock: any RobotClock, preferences: RobotPreferences,
          trace: @escaping @MainActor @Sendable (MotionTraceEvent) -> Void = { OSMotionTraceSink().record($0) }) {
@@ -120,8 +118,8 @@ final class MotionCoordinator: RobotMotionControlling {
     }
 
     deinit {
-        observer?.cancel(); timer?.cancel(); sending?.cancel(); autoTask?.cancel()
-        strengthTask?.cancel(); stopTask?.cancel(); powerOffTask?.cancel(); resynchronizationTask?.cancel()
+        observer?.cancel(); timer?.cancel(); sending?.cancel(); automatic?.task.cancel()
+        strengthUpdate?.task.cancel(); stopping?.task.cancel(); powerOff?.task.cancel(); resynchronization?.task.cancel()
     }
 
     func beginTurn(_ id: MotionTurnID) {
@@ -198,7 +196,7 @@ final class MotionCoordinator: RobotMotionControlling {
         // Cancellation from a retired playback worker cannot interrupt a newer turn or its handoff cycle.
         guard turn?.id == id else { return }
         invalidateTurn()
-        let hadAutonomousMotion = autoTask != nil || ownsTracking
+        let hadAutonomousMotion = automatic != nil || ownsTracking
         cancelAuto()
         resetPowerOff()
         if case .playbackCancelled = reason, preservesStartedCycle {
@@ -226,9 +224,9 @@ final class MotionCoordinator: RobotMotionControlling {
             settleOwnedAutomaticMotion()
             invalidateTurn()
             if active?.writtenAt == nil { discardActive() }
-            if mode != .settings, !strengthReading, let strengthToken {
-                strengthWasCancelled = true
-                link.invalidate(strengthToken)
+            if mode != .settings, let update = strengthUpdate, !update.isReading {
+                strengthUpdate?.wasCancelled = true
+                link.invalidate(update.token)
             }
         case .conversation: break
         }
@@ -239,7 +237,7 @@ final class MotionCoordinator: RobotMotionControlling {
         refreshLinkState()
         self.phase = phase
         if !isWaiting { cancelDecorativeMotion() }
-        if !permitsTrackingPhase, autoKind == .tracking { cancelAuto(); settleOwnedAutomaticMotion() }
+        if !permitsTrackingPhase, automatic?.kind == .tracking { cancelAuto(); settleOwnedAutomaticMotion() }
         service()
     }
 
@@ -250,8 +248,7 @@ final class MotionCoordinator: RobotMotionControlling {
         refreshLinkState()
         guard mode == .conversation, isWaiting, atRest,
               preferences.idleEnabled, !automaticMotionSuspended,
-              active == nil, autoTask == nil, strengthTask == nil, stopTask == nil,
-              turn?.pending.isEmpty != false else { return }
+              automatic == nil, !hasPriorityWork, let status = snapshot.status else { return }
         if preferences.trackingEnabled {
             switch trackingState {
             case .following, .holding, .returnToCenter: return
@@ -259,39 +256,35 @@ final class MotionCoordinator: RobotMotionControlling {
             }
         }
         clearAutomaticOwnership()
-        startColumn(kind: .idle, duration: 3, yaw: max(-3, min(3, yaw)), pitch: max(-2, min(2, pitch)))
+        startColumn(.idle(from: status.pose, yaw: yaw, pitch: pitch))
     }
 
     func requestYawnMotion(pitch: Double) {
         guard pitch.isFinite else { return }
         refreshLinkState()
-        guard mode == .conversation, isWaiting, atRest || ownsTracking || ownsIdle,
-              preferences.idleEnabled, !automaticMotionSuspended,
-              active == nil, strengthTask == nil, stopTask == nil,
-              turn?.pending.isEmpty != false,
-              autoTask == nil || autoKind == .tracking || autoKind == .settling || autoKind == .idle,
-              let status = snapshot.status else { return }
-        let yaw = Double(status.yawDeci) / 10
-        let currentPitch = Double(status.pitchDeci) / 10
-        guard abs(yaw) <= 45, abs(currentPitch) <= 10 else { return }
+        guard mode == .conversation, isWaiting, canReplacePose,
+              preferences.idleEnabled, !automaticMotionSuspended, !hasPriorityWork,
+              automatic?.kind != .yawn, automatic?.kind != .acknowledgement,
+              let status = snapshot.status,
+              let column = AutomaticMotionColumn.yawn(from: status.pose, pitch: pitch) else { return }
         // Keep the previous written owner until the yawn writes, so an early cancellation can settle it.
         cancelAuto()
         if trackingState == .returnToCenter { trackingReturnIssued = false }
-        startColumn(kind: .yawn, duration: 3, yaw: yaw, pitch: max(-10, min(10, pitch)))
-        yawnOwnerToken = autoToken
+        yawnOwnerToken = startColumn(column)
     }
 
     func cancelIdleFaceMotion() {
         // A tracking write may already be replacing the last idle ownership ticket.
         // The face must never cancel that higher-priority task while it waits to send.
-        guard autoKind == .idle || autoKind == .yawn || (autoTask == nil && (ownsIdle || ownsYawn)) else { return }
+        guard automatic?.kind == .idle || automatic?.kind == .yawn
+                || (automatic == nil && (ownsIdle || ownsYawn)) else { return }
         cancelAuto()
         settleOwnedAutomaticMotion(includingIdle: true)
     }
 
     /// Stop a running face-driven column: a yawn settles the pose it owns, an ordinary idle column just stops.
     private func cancelDecorativeMotion() {
-        switch autoKind {
+        switch automatic?.kind {
         case .yawn: cancelIdleFaceMotion()
         case .idle: cancelAuto()
         default: break
@@ -300,24 +293,23 @@ final class MotionCoordinator: RobotMotionControlling {
 
     func utteranceConfirmed() {
         refreshLinkState()
-        guard mode == .conversation, atRest || ownsTracking, active == nil, strengthTask == nil,
-              stopTask == nil, !automaticMotionSuspended, turn?.pending.isEmpty != false else { return }
+        guard mode == .conversation, atRest || ownsTracking, !hasPriorityWork, !automaticMotionSuspended,
+              let status = snapshot.status else { return }
         // A brief detection gap must not turn an acknowledgement into a trip to neutral.
-        if preferences.trackingEnabled, let status = snapshot.status {
-            let pose = FacePose(yaw: Double(status.yawDeci) / 10, pitch: Double(status.pitchDeci) / 10)
-            guard abs(pose.yaw) <= 45, abs(pose.pitch) <= 10, min(5, pose.pitch + 10) >= 1 else { return }
+        if preferences.trackingEnabled {
+            guard let column = AutomaticMotionColumn.trackedAcknowledgement(from: status.pose) else { return }
             cancelAuto()
-            startColumn(kind: .acknowledgement, duration: 0.6, yaw: 0, pitch: 0, facePose: pose)
+            startColumn(column)
         } else {
             guard atRest else { return }
             cancelAuto()
             clearAutomaticOwnership()
-            startColumn(kind: .acknowledgement, duration: 0.6, yaw: 0, pitch: 0)
+            startColumn(.neutralAcknowledgement(from: status.pose))
         }
     }
 
     func stopAll(reason: MotionCancellationReason) {
-        let hadMotion = active != nil || autoTask != nil || ownsTracking
+        let hadMotion = active != nil || automatic != nil || ownsTracking
         invalidateTurn()
         discardActive()
         cancelAuto()
@@ -329,13 +321,12 @@ final class MotionCoordinator: RobotMotionControlling {
         lastTrackingAttemptAt = -.infinity
         switch reason {
         case .background, .linkLost:
-            resynchronizationID = nil
-            resynchronizationTask?.cancel(); resynchronizationTask = nil
+            resynchronization?.task.cancel(); resynchronization = nil
             if case .background = reason { mode = .background }
-            if let token = strengthToken { link.invalidate(token) }
-            strengthTask?.cancel(); strengthTask = nil; strengthToken = nil; strengthReading = false
-            if let token = stopToken { link.invalidate(token) }
-            stopTask?.cancel(); stopTask = nil; stopToken = nil
+            if let update = strengthUpdate { link.invalidate(update.token); update.task.cancel() }
+            strengthUpdate = nil
+            if let stop = stopping { link.invalidate(stop.id); stop.task.cancel() }
+            stopping = nil
         case .userStop, .newConversation: sendStop()
         default: if hadMotion { sendStop() }
         }
@@ -354,14 +345,14 @@ final class MotionCoordinator: RobotMotionControlling {
         if state != .returnToCenter { trackingReturnIssued = false }
         trackingState = state
         // Keep the newest camera state, but let the yawn finish before tracking sends again.
-        if autoKind == .yawn { return }
+        if automatic?.kind == .yawn { return }
         let interruptsIdle: Bool
         switch state {
         case .following, .holding, .returnToCenter: interruptsIdle = true
         case .disabled, .searching: interruptsIdle = false
         }
-        if autoKind == .tracking || (autoKind == .idle && interruptsIdle) { cancelAuto() }
-        if state == .disabled || (enteringHold && autoKind != .acknowledgement) {
+        if automatic?.kind == .tracking || (automatic?.kind == .idle && interruptsIdle) { cancelAuto() }
+        if state == .disabled || (enteringHold && automatic?.kind != .acknowledgement) {
             settleOwnedAutomaticMotion(includingIdle: enteringHold)
         }
         service()
@@ -392,17 +383,21 @@ final class MotionCoordinator: RobotMotionControlling {
     }
 
     private func settleOwnedAutomaticMotion(includingIdle: Bool = false) {
-        guard ownsTracking || (includingIdle && ownsIdle), active == nil, let status = snapshot.status else {
+        guard ownsTracking || (includingIdle && ownsIdle), active == nil, let owner = automaticOwnerToken else {
             clearAutomaticOwnership()
             return
         }
         cancelAuto()
-        startTrackingCommand(.move(yawDeci: status.yawDeci, pitchDeci: status.pitchDeci, speed: 10),
-                             validUntil: clock.now + 0.3, settling: true)
+        startSettling(replacing: owner)
     }
 
-    private var ready: Bool { resynchronizationID == nil && snapshot.isMotionReady(at: clock.now) }
+    private var ready: Bool { resynchronization == nil && snapshot.isMotionReady(at: clock.now) }
     private var atRest: Bool { ready && snapshot.status?.isAtRest == true }
+    /// The head is still, or moves only under an automatic write that another one may replace.
+    private var canReplacePose: Bool { atRest || ownsTracking || ownsIdle }
+    private var hasCommandInFlight: Bool { active != nil || strengthUpdate != nil || stopping != nil }
+    /// A requested gesture, a strength update or STOP goes before any automatic motion.
+    private var hasPriorityWork: Bool { hasCommandInFlight || turn?.pending.isEmpty == false }
     private var isWaiting: Bool { phase == .idle || phase == .listening }
     private var permitsTrackingPhase: Bool { phase.permitsFaceTracking }
     private var preservesStartedCycle: Bool {
@@ -458,7 +453,7 @@ final class MotionCoordinator: RobotMotionControlling {
         let newStatus = snapshot.status != next.status || snapshot.statusReceivedAt != next.statusReceivedAt
         snapshot = next
         updateTimer()
-        if let write = next.automaticWrite, write.token == autoToken, autoKind != .settling {
+        if let write = next.automaticWrite, let automatic, write.token == automatic.token, automatic.kind != .settling {
             automaticOwnerConnection = next.connectionID
             automaticOwnerToken = write.token
             if write.priority == .tracking {
@@ -497,8 +492,7 @@ final class MotionCoordinator: RobotMotionControlling {
         cancelAuto()
         resetPowerOff()
         let id = UUID(), connection = snapshot.connectionID, link = link
-        resynchronizationID = id
-        resynchronizationTask = Task { [weak self] in
+        resynchronization = PendingOperation(id: id, task: Task { [weak self] in
             var synchronizedRest = false
             do {
                 try Task.checkCancellation()
@@ -506,11 +500,10 @@ final class MotionCoordinator: RobotMotionControlling {
                 let status = try RobotProtocol.decodeStatus(try await link.read(.status))
                 synchronizedRest = status.isOperational && status.isAtRest
             } catch { }
-            guard let self, self.resynchronizationID == id else { return }
+            guard let self, self.resynchronization?.id == id else { return }
             self.refreshLinkState()
-            guard self.resynchronizationID == id else { return }
-            self.resynchronizationID = nil
-            self.resynchronizationTask = nil
+            guard self.resynchronization?.id == id else { return }
+            self.resynchronization = nil
             if !synchronizedRest, link.snapshot.connectionID == connection {
                 // A failed read or a still-busy robot recovers through disconnect, without STOP.
                 link.suspend()
@@ -518,7 +511,7 @@ final class MotionCoordinator: RobotMotionControlling {
                 self.refreshLinkState()
             }
             self.service()
-        }
+        })
     }
 
     private func service() {
@@ -526,9 +519,9 @@ final class MotionCoordinator: RobotMotionControlling {
         let current = link.snapshot
         if current != snapshot { receive(current); return }
         if !preferences.idleEnabled { cancelDecorativeMotion() }
-        if active == nil, autoTask == nil, stopTask == nil, atRest, strengthTask == nil,
+        if automatic == nil, !hasCommandInFlight, atRest,
            mode == .conversation || mode == .settings { applyStrengthIfNeeded() }
-        if active == nil, autoTask == nil, stopTask == nil, strengthTask == nil,
+        if automatic == nil, !hasCommandInFlight,
            mode == .conversation, atRest || ownsTracking, turn?.valid == true,
            var next = turn?.pending.first, turn?.speechAt != nil || next.request.startsBeforeSpeech,
            let limits = snapshot.limits, let status = snapshot.status {
@@ -639,8 +632,12 @@ final class MotionCoordinator: RobotMotionControlling {
         if let turn, turn.generationDone, turn.speechDone, turn.pending.isEmpty, active?.turn != turn.id { self.turn = nil }
     }
 
-    private func gestureOrigin(for current: RobotStatus) -> (yawDeci: Int16, pitchDeci: Int16) {
-        preferences.trackingEnabled ? (current.yawDeci, current.pitchDeci) : (0, 0)
+    private func gestureOrigin(for current: RobotStatus) -> RobotStatus {
+        preferences.trackingEnabled ? current : current.with(yawDeci: 0, pitchDeci: 0)
+    }
+
+    private func aim(at target: RobotTrackingTarget) -> (yawDeci: Int16, pitchDeci: Int16) {
+        (.init(deciDegrees: target.yaw, cap: 45), .init(deciDegrees: target.pitch, cap: 20))
     }
 
     private func command(for request: RobotMotionRequest, current: RobotStatus) -> RobotCommand {
@@ -654,7 +651,8 @@ final class MotionCoordinator: RobotMotionControlling {
         case .center: return .center(speed: 100)
         case .lookAtUser:
             guard let target = freshTracking else { return .center(speed: 100) }
-            return .move(yawDeci: deci(target.yaw, cap: 45), pitchDeci: deci(target.pitch, cap: 20), speed: 100)
+            let aim = aim(at: target)
+            return .move(yawDeci: aim.yawDeci, pitchDeci: aim.pitchDeci, speed: 100)
         }
         let origin = gestureOrigin(for: current)
         return .gestureAt(id: id, ampDeci: request.amplitudeDeci, repeats: 1, speed: 100,
@@ -663,12 +661,12 @@ final class MotionCoordinator: RobotMotionControlling {
 
     private func estimate(_ request: RobotMotionRequest, limits: RobotLimits, current: RobotStatus) -> TimeInterval {
         guard request.gesture == .lookAtUser, let target = freshTracking else {
-            let origin = gestureOrigin(for: current)
             return GestureTiming.estimate(request: request, limits: limits, current: current,
-                                          anchor: FacePose(yaw: Double(origin.yawDeci) / 10, pitch: Double(origin.pitchDeci) / 10))
+                                          anchor: gestureOrigin(for: current).pose)
         }
-        let delta = current.with(yawDeci: Int16(clamping: Int(current.yawDeci) - Int(deci(target.yaw, cap: 45))),
-                                 pitchDeci: Int16(clamping: Int(current.pitchDeci) - Int(deci(target.pitch, cap: 20))))
+        let aim = aim(at: target)
+        let delta = current.with(yawDeci: Int16(clamping: Int(current.yawDeci) - Int(aim.yawDeci)),
+                                 pitchDeci: Int16(clamping: Int(current.pitchDeci) - Int(aim.pitchDeci)))
         return GestureTiming.estimate(request: request, limits: limits, current: delta)
     }
 
@@ -686,67 +684,52 @@ final class MotionCoordinator: RobotMotionControlling {
         guard !desired.matches(actual), failedStrength != attempt else { return }
         resetPowerOff()
         let token = UUID()
-        strengthToken = token
-        strengthReading = false
-        strengthWasCancelled = false
         let link = link, clock = clock
-        strengthTask = Task { [weak self] in
+        strengthUpdate = StrengthUpdate(token: token, task: Task { [weak self] in
             do {
                 try Task.checkCancellation()
                 guard link.snapshot.connectionID == connection else { throw RobotLinkFailure.disconnected }
                 try await link.send(.setLimits(desired.velocityLimits), priority: .calibration,
                                     token: token, expiresAt: clock.now + 0.3)
-                guard let self, self.strengthToken == token, self.snapshot.connectionID == connection else { return }
-                self.strengthReading = true
+                guard let self, self.strengthUpdate?.token == token, self.snapshot.connectionID == connection else { return }
+                self.strengthUpdate?.isReading = true
                 let confirmed = try RobotProtocol.decodeLimits(try await link.read(.limits))
-                guard self.strengthToken == token, self.snapshot.connectionID == connection else { return }
+                guard self.strengthUpdate?.token == token, self.snapshot.connectionID == connection else { return }
                 if !desired.matches(confirmed) { self.failedStrength = attempt }
                 self.finishStrength(token)
             } catch {
-                guard let self, self.strengthToken == token else { return }
-                if !self.strengthWasCancelled { self.failedStrength = attempt }
+                guard let self, let update = self.strengthUpdate, update.token == token else { return }
+                if !update.wasCancelled { self.failedStrength = attempt }
                 self.finishStrength(token)
             }
-        }
+        })
     }
 
     private func finishStrength(_ token: UUID) {
-        guard strengthToken == token else { return }
-        strengthTask = nil
-        strengthToken = nil
-        strengthReading = false
-        strengthWasCancelled = false
+        guard strengthUpdate?.token == token else { return }
+        strengthUpdate = nil
         service()
     }
 
     private func serviceAutonomous() {
-        let permitted = mode == .conversation && permitsTrackingPhase && !automaticMotionSuspended
-            && active == nil && strengthTask == nil && stopTask == nil && turn?.pending.isEmpty != false
-        guard permitted, autoTask == nil else { return }
-        if preferences.trackingEnabled {
-            switch trackingState {
-            case .following:
-                if let target = freshTracking, atRest || ownsTracking || ownsIdle {
-                    if let command = stabilizedTrackingCommand(for: target), trackingCadenceReady {
-                        startTrackingCommand(command, validUntil: target.validUntil)
-                    }
-                }
-                return
-            case .holding: return
-            case .returnToCenter:
-                if !trackingReturnIssued {
-                    if atRest || ownsTracking || ownsIdle, trackingCadenceReady {
-                        startTrackingCommand(.move(yawDeci: 0, pitchDeci: 0, speed: 10), validUntil: clock.now + 0.3)
-                    }
-                    return
-                }
-            case .disabled, .searching: break
+        guard mode == .conversation, permitsTrackingPhase, !automaticMotionSuspended,
+              automatic == nil, !hasPriorityWork, preferences.trackingEnabled else { return }
+        switch trackingState {
+        case .following:
+            if let target = freshTracking, canReplacePose,
+               let command = stabilizedTrackingCommand(for: target), trackingCadenceReady {
+                startTracking(command, validUntil: target.validUntil)
             }
+        case .returnToCenter:
+            if !trackingReturnIssued, canReplacePose, trackingCadenceReady {
+                startTracking(.move(yawDeci: 0, pitchDeci: 0, speed: 10), validUntil: clock.now + 0.3)
+            }
+        case .holding, .disabled, .searching: break
         }
     }
 
     private func stabilizedTrackingCommand(for target: RobotTrackingTarget) -> RobotCommand? {
-        var yaw = deci(target.yaw, cap: 45), pitch = deci(target.pitch, cap: 10)
+        var yaw = Int16(deciDegrees: target.yaw, cap: 45), pitch = Int16(deciDegrees: target.pitch, cap: 10)
         if ownsTracking, case let .move(previousYaw, previousPitch, speed)? = lastTrackingCommand, speed == 20 {
             // Compare against the last actual write so slow movement accumulates, while
             // detection noise cannot repeatedly restart the same physical motion.
@@ -762,114 +745,93 @@ final class MotionCoordinator: RobotMotionControlling {
             && clock.now - lastTrackingAttemptAt >= 0.2 - 0.000_001
     }
 
-    private func startColumn(kind: AutoKind, duration: TimeInterval, yaw: Double, pitch: Double, facePose: FacePose? = nil) {
+    @discardableResult
+    private func startColumn(_ column: AutomaticMotionColumn) -> UUID {
         resetPowerOff()
-        let token = UUID()
-        autoToken = token
-        autoKind = kind
-        let start = clock.now
-        let currentYaw = Double(snapshot.status?.yawDeci ?? 0) / 10
-        let currentPitch = Double(snapshot.status?.pitchDeci ?? 0) / 10
-        // Face-driven columns: ordinary idle motion stays within ±3° yaw / ±2° pitch, speed 10.
-        // The yawn alone keeps the actual yaw and may dip to −10° pitch.
-        let decorative = kind == .idle || kind == .yawn
-        let pitchLimit: Double = kind == .yawn ? 10 : 2
-        let fromYaw = kind == .yawn ? currentYaw : max(-3, min(3, currentYaw))
-        let fromPitch = max(-pitchLimit, min(pitchLimit, currentPitch))
-        // A small acknowledgement can start at a manual endpoint. Recenter gently.
-        let needsSlowApproach = abs(currentYaw) > 3 || abs(currentPitch) > 2
-        let speed: UInt8 = facePose != nil ? 20 : (decorative || needsSlowApproach ? 10 : 100)
-        // A yawn temporarily owns the tracking lane so it can replace an in-flight tracking MOVE.
-        let priority: RobotCommandPriority = switch kind {
-        case .yawn: .tracking
-        case .idle: .idleMotion
-        default: facePose == nil ? .motion : .tracking
-        }
+        let token = UUID(), start = clock.now
         let link = link, clock = clock, connection = snapshot.connectionID
-        autoTask = Task { [weak self] in
+        automatic = AutomaticMotion(kind: column.kind, token: token, task: Task { [weak self] in
             do {
                 var next = start
                 while true {
                     try await clock.sleep(until: next)
-                    guard let self, self.autoToken == token, self.mode == .conversation,
+                    guard let self, self.automatic?.token == token, self.mode == .conversation,
                           link.snapshot.connectionID == connection, self.ready else { break }
-                    let elapsed = clock.now - start
-                    let u = elapsed + 0.000_001 >= duration ? 1 : max(0, elapsed / duration)
-                    let y: Double, p: Double
-                    if kind == .acknowledgement {
-                        let amplitude = facePose.map { min(5, $0.pitch + 10) } ?? 5
-                        y = facePose?.yaw ?? 0
-                        let dip = u <= 0.5 ? amplitude * Self.smooth(u * 2) : amplitude * (1 - Self.smooth((u - 0.5) * 2))
-                        p = (facePose?.pitch ?? 0) - dip
-                    } else {
-                        y = fromYaw + (yaw - fromYaw) * Self.smooth(u)
-                        p = fromPitch + (pitch - fromPitch) * Self.smooth(u)
-                    }
-                    let command = RobotCommand.move(yawDeci: self.deci(y, cap: kind == .idle ? 3 : 45),
-                                                    pitchDeci: self.deci(p, cap: decorative ? pitchLimit : 20),
-                                                    speed: speed)
-                    try await link.send(command, priority: priority, token: token, expiresAt: clock.now + 0.3)
-                    if decorative || facePose != nil, self.autoToken == token {
+                    let progress = column.progress(at: clock.now - start)
+                    let command = column.command(at: progress)
+                    try await link.send(command, priority: column.priority, token: token, expiresAt: clock.now + 0.3)
+                    if column.priority.isAutomatic, self.automatic?.token == token {
                         self.automaticOwnerConnection = connection
                         self.automaticOwnerToken = token
-                        if facePose != nil {
+                        if column.kind == .acknowledgement {
                             self.lastTrackingCommand = command
                             self.lastTrackingWriteAt = clock.now
                         }
                     }
-                    if u >= 1 { break }
+                    if progress >= 1 { break }
                     // Missed deadlines skip samples rather than emitting an old burst.
                     next = clock.now + 0.05
                 }
             } catch { }
             self?.finishAuto(token)
-        }
+        })
+        return token
     }
 
-    private func startTrackingCommand(_ command: RobotCommand, validUntil: TimeInterval, settling: Bool = false) {
+    private func startTracking(_ command: RobotCommand, validUntil: TimeInterval) {
         resetPowerOff()
-        let token = UUID()
-        autoToken = token
-        autoKind = settling ? .settling : .tracking
         lastTrackingAttemptAt = clock.now
+        let token = UUID(), returning = trackingState == .returnToCenter
         let link = link, clock = clock, connection = snapshot.connectionID
-        let returning = trackingState == .returnToCenter
-        let settlingOwner = settling ? automaticOwnerToken : nil
-        autoTask = Task { [weak self] in
+        automatic = AutomaticMotion(kind: .tracking, token: token, task: Task { [weak self] in
             do {
                 try Task.checkCancellation()
                 guard link.snapshot.connectionID == connection else { throw RobotLinkFailure.disconnected }
-                if settling, let settlingOwner {
-                    try await link.settleAutomaticMotion(replacing: settlingOwner, token: token,
-                                                         expiresAt: min(validUntil, clock.now + 0.3))
-                } else if !settling {
-                    try await link.send(command, priority: .tracking, token: token, expiresAt: min(validUntil, clock.now + 0.3))
-                } else { throw RobotLinkFailure.notReady }
-                if let self, self.autoToken == token, self.snapshot.connectionID == connection {
+                try await link.send(command, priority: .tracking, token: token, expiresAt: min(validUntil, clock.now + 0.3))
+                if let self, self.automatic?.token == token, self.snapshot.connectionID == connection {
                     self.lastTrackingWriteAt = clock.now
-                    if settling { self.clearAutomaticOwnership() }
-                    else {
-                        self.automaticOwnerConnection = connection
-                        self.automaticOwnerToken = token
-                        self.lastTrackingCommand = command
-                        if returning { self.trackingReturnIssued = true }
-                    }
+                    self.automaticOwnerConnection = connection
+                    self.automaticOwnerToken = token
+                    self.lastTrackingCommand = command
+                    if returning { self.trackingReturnIssued = true }
                 }
             } catch { }
             self?.finishAuto(token)
-        }
+        })
+    }
+
+    /// Replaces the automatic MOVE this coordinator still owns with one that holds the current pose.
+    private func startSettling(replacing owner: UUID) {
+        let validUntil = clock.now + 0.3
+        resetPowerOff()
+        lastTrackingAttemptAt = clock.now
+        let token = UUID()
+        let link = link, clock = clock, connection = snapshot.connectionID
+        automatic = AutomaticMotion(kind: .settling, token: token, task: Task { [weak self] in
+            do {
+                try Task.checkCancellation()
+                guard link.snapshot.connectionID == connection else { throw RobotLinkFailure.disconnected }
+                try await link.settleAutomaticMotion(replacing: owner, token: token, expiresAt: validUntil)
+                if let self, self.automatic?.token == token, self.snapshot.connectionID == connection {
+                    self.lastTrackingWriteAt = clock.now
+                    self.clearAutomaticOwnership()
+                }
+            } catch { }
+            self?.finishAuto(token)
+        })
     }
 
     private func finishAuto(_ token: UUID) {
-        guard autoToken == token else { return }
-        autoTask = nil; autoToken = nil; autoKind = nil
+        guard automatic?.token == token else { return }
+        automatic = nil
         service()
     }
 
     private func cancelAuto() {
-        if let token = autoToken { link.invalidate(token) }
-        autoTask?.cancel()
-        autoTask = nil; autoToken = nil; autoKind = nil
+        guard let automatic else { return }
+        link.invalidate(automatic.token)
+        automatic.task.cancel()
+        self.automatic = nil
     }
 
     private func servicePowerOff() {
@@ -878,61 +840,54 @@ final class MotionCoordinator: RobotMotionControlling {
         // Reattaching PWM can visibly jump. Keep it continuous while idle motion is enabled,
         // including a trip through settings before returning to the conversation.
         guard permitted, preferences.allowsIdlePowerOff, atRest, snapshot.status?.isActiveAtRest == true,
-              active == nil, autoTask == nil, strengthTask == nil, stopTask == nil else {
-            if restSince != nil || powerOffTicket != nil { resetPowerOff() }
+              automatic == nil, !hasCommandInFlight else {
+            if restSince != nil || powerOff != nil { resetPowerOff() }
             return
         }
         if restSince == nil { restSince = clock.now }
         guard !powerOffIssued, clock.now - restSince! >= 2 - 0.000_001 else { return }
         powerOffIssued = true
-        let generation = restGeneration, ticket = UUID(), connection = snapshot.connectionID
-        powerOffTicket = ticket
+        let ticket = UUID(), connection = snapshot.connectionID
         let link = link, clock = clock
-        powerOffTask = Task { [weak self] in
-            guard let self, self.preferences.allowsIdlePowerOff, self.restGeneration == generation,
+        powerOff = PendingOperation(id: ticket, task: Task { [weak self] in
+            guard let self, self.preferences.allowsIdlePowerOff, self.powerOff?.id == ticket,
                   self.snapshot.connectionID == connection, link.snapshot.connectionID == connection,
                   self.atRest, self.snapshot.status?.isActiveAtRest == true else { return }
             do {
                 try await link.send(.torque(false), priority: .idlePowerOff, token: ticket, expiresAt: clock.now + 0.3)
             } catch {
-                if self.restGeneration == generation {
+                if self.powerOff?.id == ticket {
                     self.restSince = clock.now
                     self.powerOffIssued = false
                 }
             }
-            if self.powerOffTicket == ticket { self.powerOffTask = nil; self.powerOffTicket = nil }
-        }
+            if self.powerOff?.id == ticket { self.powerOff = nil }
+        })
     }
 
     private func resetPowerOff() {
-        restGeneration = UUID()
-        if let ticket = powerOffTicket { link.invalidate(ticket) }
-        powerOffTask?.cancel()
-        powerOffTask = nil; powerOffTicket = nil
+        if let powerOff { link.invalidate(powerOff.id); powerOff.task.cancel() }
+        powerOff = nil
         restSince = nil
         powerOffIssued = false
     }
 
     private func sendStop() {
         clearAutomaticOwnership()
-        guard snapshot.state == .connected, stopTask == nil else { return }
+        guard snapshot.state == .connected, stopping == nil else { return }
         let token = UUID()
-        stopToken = token
         let link = link, clock = clock, connection = snapshot.connectionID
-        stopTask = Task { [weak self] in
+        stopping = PendingOperation(id: token, task: Task { [weak self] in
             do {
                 try Task.checkCancellation()
                 guard link.snapshot.connectionID == connection else { throw RobotLinkFailure.disconnected }
                 try await link.send(.stop, priority: .manualStop, token: token, expiresAt: clock.now + 0.3)
             } catch { }
-            guard let self, self.stopToken == token else { return }
-            self.stopTask = nil; self.stopToken = nil
+            guard let self, self.stopping?.id == token else { return }
+            self.stopping = nil
             self.service()
-        }
+        })
     }
-
-    private static func smooth(_ u: Double) -> Double { u * u * u * (u * (6 * u - 15) + 10) }
-    private func deci(_ value: Double, cap: Double) -> Int16 { Int16((max(-cap, min(cap, value)) * 10).rounded()) }
 
     private func record(_ point: MotionTracePoint, turn: MotionTurnID? = nil, cycle: UUID? = nil,
                         result: MotionTraceResult? = nil, speechToSend: TimeInterval? = nil,

@@ -5,10 +5,7 @@ import Observation
 @MainActor
 final class ConversationIdleClock: RobotClock {
     private let origin = ContinuousClock.now
-    var now: TimeInterval {
-        let elapsed = origin.duration(to: .now).components
-        return Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
-    }
+    var now: TimeInterval { origin.duration(to: .now).timeInterval }
     func sleep(until deadline: TimeInterval) async throws {
         try await Task.sleep(for: .seconds(max(0, deadline - now)))
     }
@@ -50,10 +47,7 @@ final class ConversationInactivity {
 
     func recordActivity() {
         guard state != .sleeping else { return }
-        activityGeneration &+= 1
-        lastActivity = clock.now
-        setState(.awake)
-        evaluate()
+        wake()
     }
 
     /// Stay asleep until a pending dock request is verified or the user explicitly wakes the cat.

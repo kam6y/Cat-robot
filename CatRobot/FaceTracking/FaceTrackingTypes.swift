@@ -39,6 +39,11 @@ struct FacePose: Equatable, Sendable {
     let pitch: Double
 }
 
+extension RobotStatus {
+    /// The commanded neck angles in degrees.
+    var pose: FacePose { .init(yaw: yawDegrees, pitch: pitchDegrees) }
+}
+
 enum FaceCameraAuthorization: Equatable, Sendable {
     case notDetermined, authorized, denied, restricted
 }

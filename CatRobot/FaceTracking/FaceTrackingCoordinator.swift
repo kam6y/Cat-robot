@@ -175,8 +175,8 @@ final class FaceTrackingCoordinator {
     }
 
     private func recordCurrentPose() {
-        guard let received = link.snapshot.statusReceivedAt, let pose = link.snapshot.status else { return }
-        poseHistory.record(at: received, pose: .init(yaw: Double(pose.yawDeci) / 10, pitch: Double(pose.pitchDeci) / 10))
+        guard let received = link.snapshot.statusReceivedAt, let status = link.snapshot.status else { return }
+        poseHistory.record(at: received, pose: status.pose)
     }
 
     private func receive(_ event: FaceCaptureEvent) {

@@ -21,16 +21,15 @@ enum ConversationSheet: Equatable, Sendable {
 @MainActor
 @Observable
 final class ConversationAppCoordinator {
-    /// 会話メニューの modal（設定か会話の履歴）を出している。
-    private(set) var showsVoiceSettings = false
-    /// 出している、または出そうとしている modal の種類。
+    /// 設定と履歴は会話を止めてから表示し、録音の終了を待って閉じる。
+    private enum SheetPhase { case closed, opening, presented, closing }
+    private var sheetPhase: SheetPhase = .closed
     private(set) var sheet: ConversationSheet = .settings(nil)
-    /// 会話メニューの「新しい会話を始める…」の確認を出している。前面でなくなる・modal を開く・眠ると閉じる。
+    var showsVoiceSettings: Bool { sheetPhase == .presented }
+    var isOpeningVoiceSettings: Bool { sheetPhase == .opening }
+    private var isVoiceSettingsClosed: Bool { sheetPhase == .closed }
+    /// 前面でなくなる・シートを開く・眠ると閉じる。
     private(set) var confirmsNewConversation = false
-    private(set) var isOpeningVoiceSettings = false
-    /// 閉じた設定で、声で呼びかけを入力していた聞き取りがマイクを手放すのを待っている。終わるまで会話に戻らない。
-    private var isClosingVoiceSettings = false
-    private var isVoiceSettingsClosed: Bool { !showsVoiceSettings && !isOpeningVoiceSettings && !isClosingVoiceSettings }
     @ObservationIgnored private var voiceSettingsTask: Task<Void, Never>?
     private(set) var destination: ConversationAppDestination = .onboarding
     let inactivity: ConversationInactivity
@@ -141,24 +140,24 @@ final class ConversationAppCoordinator {
     }
 
     private func wakeFromSleeping() {
-        launchAction(allowWhileSleeping: true) { [weak self] in
-            guard let self else { return }
+        launchAction(allowWhileSleeping: true) { app in
             // A tap can arrive while recognizer/audio shutdown is still suspended.
-            await self.pauseTask?.value
-            guard !Task.isCancelled, self.scenePhase == .active, self.isVoiceSettingsClosed,
-                  self.isSleeping else { return }
-            self.dockRequiresTap = false
-            self.pausedBeforeSleep = false
-            self.inactivity.wake()
-            self.updateRobotScene()
-            await self.viewModel.startConversation()
+            await app.pauseTask?.value
+            guard !Task.isCancelled, app.scenePhase == .active, app.isVoiceSettingsClosed,
+                  app.isSleeping else { return }
+            app.dockRequiresTap = false
+            app.pausedBeforeSleep = false
+            app.inactivity.wake()
+            app.updateRobotScene()
+            await app.viewModel.startConversation()
         }
     }
 
     /// The mode while the scene is active: conversation unless a settings sheet owns the robot.
     private var activeControlMode: RobotControlMode {
         if dockRequiresTap { return .inactive }
-        return isVoiceSettingsClosed ? (isSleeping ? .inactive : .conversation) : settingsModel?.effectiveControlMode ?? .settings
+        if !isVoiceSettingsClosed { return settingsModel?.effectiveControlMode ?? .settings }
+        return isSleeping ? .inactive : .conversation
     }
 
     private var sceneControlMode: RobotControlMode {
@@ -375,7 +374,7 @@ final class ConversationAppCoordinator {
     private func presentSheet(_ kind: ConversationSheet) {
         guard scenePhase == .active, isVoiceSettingsClosed else { return }
         sheet = kind
-        isOpeningVoiceSettings = true
+        sheetPhase = .opening
         updateInactivity()
         settingsModel?.setApplicationMode(nil)
         settingsModel?.settingsDidOpen()
@@ -394,12 +393,11 @@ final class ConversationAppCoordinator {
             self.voiceSettingsTask = nil
             guard self.scenePhase == .active, self.actionSceneGeneration == generation else {
                 // 開く途中で場面が変わりシートを出さない。前面に戻っていれば、ここで聞き取りを再開する。
-                self.isOpeningVoiceSettings = false
+                self.sheetPhase = .closed
                 self.resumeAfterSettings()
                 return
             }
-            self.isOpeningVoiceSettings = false
-            self.showsVoiceSettings = true
+            self.sheetPhase = .presented
             self.updateWakePhraseRecorder()
         }
     }
@@ -423,29 +421,28 @@ final class ConversationAppCoordinator {
 
     /// 設定と履歴のどちらからも、同じ経路で会話に戻る。
     func closeVoiceSettings() {
-        guard !isOpeningVoiceSettings, !isClosingVoiceSettings, settingsModel?.calibration == nil else { return }
-        showsVoiceSettings = false
+        guard sheetPhase != .opening, sheetPhase != .closing, settingsModel?.calibration == nil else { return }
+        let recorder = wakePhraseRecorder?.isRecording == true ? wakePhraseRecorder : nil
+        sheetPhase = recorder == nil ? .closed : .closing
         updateWakePhraseRecorder()
-        guard let wakePhraseRecorder, wakePhraseRecorder.isRecording else {
-            updateInactivity()
+        updateInactivity()
+        guard let recorder else {
             resumeAfterSettings()
             return
         }
         // 声で呼びかけを入力している途中なら、認識器と音声の session を手放し終わってから会話の聞き取りに戻る。
-        isClosingVoiceSettings = true
-        updateInactivity()
-        voiceSettingsTask = Task { @MainActor [weak self, wakePhraseRecorder] in
-            await wakePhraseRecorder.cancel()
+        voiceSettingsTask = Task { @MainActor [weak self, recorder] in
+            await recorder.cancel()
             guard let self else { return }
             self.voiceSettingsTask = nil
-            self.isClosingVoiceSettings = false
+            self.sheetPhase = .closed
             self.resumeAfterSettings()
         }
     }
 
     /// 声で呼びかけを入力できるのは、設定のシートを出し切っていて、閉じる途中でなく、場面が前面のときだけ。
     private func updateWakePhraseRecorder() {
-        wakePhraseRecorder?.setAvailable(scenePhase == .active && !dockRequiresTap && showsVoiceSettings && !isClosingVoiceSettings
+        wakePhraseRecorder?.setAvailable(scenePhase == .active && !dockRequiresTap && showsVoiceSettings
                                          && sheet != .history)
     }
 
@@ -458,29 +455,9 @@ final class ConversationAppCoordinator {
 
     func makeActions(openSettings: @escaping @MainActor () -> Void) -> ConversationActions {
         ConversationActions(
-            toggleListening: { [weak self] in
-                guard let self else { return }
-                if self.isSleeping {
-                    if self.dockRequiresTap {
-                        self.wakeRequest.cancel()
-                        self.link?.holdWakeMotion()
-                    }
-                    self.wakeFromSleeping()
-                    return
-                }
-                self.launchAction { [weak self] in
-                    guard let self else { return }
-                    self.inactivity.recordActivity()
-                    await self.viewModel.toggleListening()
-                }
-            },
-            showTypedInput: { [weak self] in
-                guard let self, !self.isSleeping else { return }
-                self.viewModel.showTypedInput()
-            },
-            hideTypedInput: { [weak self] in
-                self?.viewModel.hideTypedInput()
-            },
+            toggleListening: { [weak self] in self?.toggleListening() },
+            showTypedInput: { [weak self] in self?.showTypedInput() },
+            hideTypedInput: { [weak self] in self?.viewModel.hideTypedInput() },
             updateTypedText: { [weak self] text in
                 guard let self, !self.isSleeping else { return }
                 self.viewModel.updateTypedText(text)
@@ -488,72 +465,80 @@ final class ConversationAppCoordinator {
             sendTypedText: { [weak self] in
                 guard let self else { return }
                 let submitted = self.viewModel.viewState.typedText
-                self.launchAction { [weak self] in
-                    await self?.viewModel.submitTypedText(submitted)
+                self.launchAction { app in
+                    await app.viewModel.submitTypedText(submitted)
                 }
             },
-            performRecovery: { [weak self] action in
-                guard let self else { return }
-                switch action {
-                case .retry:
-                    self.launchAction { [weak self] in
-                        await self?.viewModel.retryRecovery()
-                    }
-                case .openSettings:
-                    openSettings()
-                case .showTypedInput:
-                    guard !self.isSleeping else { return }
-                    self.viewModel.showTypedInput()
-                case .openConnectionSettings:
-                    self.openVoiceSettings(category: .hermesConnection)
-                case .startNewConversation:
-                    self.launchNewConversation()
-                }
-            },
+            performRecovery: { [weak self] in self?.recover($0, openSettings: openSettings) },
             openVoiceSettings: { [weak self] in self?.openVoiceSettings() },
             openHistory: { [weak self] in self?.openHistory() },
             // 記憶のカードからの「新しい会話を始める」。失敗のカードは performRecovery を使う。
             startNewConversation: { [weak self] in self?.launchNewConversation() },
             requestNewConversation: { [weak self] in self?.requestNewConversation() },
-            retryMemory: { [weak self] in
-                self?.launchAction(allowWhileSleeping: true) { [weak self] in
-                    guard let self else { return }
-                    // 削除失敗からの復旧は会話を止めて行うので、成功したら再開する。
-                    // 保存の再試行は聞き取りに触れないので、猫のタップによる一時停止もそのまま残す。
-                    let recoversFromForgetFailure: Bool
-                    if case .forgetFailed = self.viewModel.viewState.memoryState {
-                        recoversFromForgetFailure = true
-                    } else {
-                        recoversFromForgetFailure = false
-                    }
-                    await self.viewModel.retryMemoryOperation()
-                    if recoversFromForgetFailure { self.resumeListeningIfNeeded() }
-                }
-            },
-            idleFaceMotion: { [weak self] cue in
-                guard let self, self.canRunConversation,
-                      self.viewModel.viewState.allowsIdleFaceLife, !self.viewModel.hasPendingSpeech,
-                      !self.look.isLooking, self.expressions.heldExpression == nil else { return }
-                switch cue.kind {
-                case .idle: self.motion.requestIdleFaceMotion(yaw: cue.yaw, pitch: cue.pitch)
-                case .yawn: self.motion.requestYawnMotion(pitch: cue.pitch)
-                }
-            },
+            retryMemory: { [weak self] in self?.retryMemory() },
+            idleFaceMotion: { [weak self] in self?.requestIdleMotion($0) },
             cancelIdleFaceMotion: { [weak self] in self?.motion.cancelIdleFaceMotion() }
         )
     }
 
+    private func toggleListening() {
+        if isSleeping {
+            if dockRequiresTap {
+                wakeRequest.cancel()
+                link?.holdWakeMotion()
+            }
+            wakeFromSleeping()
+            return
+        }
+        launchAction { app in
+            app.inactivity.recordActivity()
+            await app.viewModel.toggleListening()
+        }
+    }
+
+    private func showTypedInput() {
+        guard !isSleeping else { return }
+        viewModel.showTypedInput()
+    }
+
+    private func recover(_ action: ConversationRecoveryAction, openSettings: @MainActor () -> Void) {
+        switch action {
+        case .retry: launchAction { await $0.viewModel.retryRecovery() }
+        case .openSettings: openSettings()
+        case .showTypedInput: showTypedInput()
+        case .openConnectionSettings: openVoiceSettings(category: .hermesConnection)
+        case .startNewConversation: launchNewConversation()
+        }
+    }
+
+    private func retryMemory() {
+        launchAction(allowWhileSleeping: true) { app in
+            // 削除失敗からの復旧だけ聞き取りを再開。保存の再試行ではタップによる一時停止を保つ。
+            let previous = app.viewModel.viewState.memoryState
+            await app.viewModel.retryMemoryOperation()
+            if case .forgetFailed = previous { app.resumeListeningIfNeeded() }
+        }
+    }
+
+    private func requestIdleMotion(_ cue: CatIdleNeckCue) {
+        guard canRunConversation, viewModel.viewState.allowsIdleFaceLife, !viewModel.hasPendingSpeech,
+              !look.isLooking, expressions.heldExpression == nil else { return }
+        switch cue.kind {
+        case .idle: motion.requestIdleFaceMotion(yaw: cue.yaw, pitch: cue.pitch)
+        case .yawn: motion.requestYawnMotion(pitch: cue.pitch)
+        }
+    }
+
     /// 新しい Hermes の session で会話を始める。メニューと失敗・記憶の出口が同じ経路を使う。
     private func launchNewConversation() {
-        launchAction { [weak self] in
-            guard let self else { return }
-            self.hasStartedConversation = false
-            self.inactivity.recordActivity()
-            self.updateInactivity()
-            self.updateFaceEnvironment()
-            self.faceTracking?.resetConversation()
-            await self.viewModel.startNewConversation()
-            self.resumeListeningIfNeeded()
+        launchAction { app in
+            app.hasStartedConversation = false
+            app.inactivity.recordActivity()
+            app.updateInactivity()
+            app.updateFaceEnvironment()
+            app.faceTracking?.resetConversation()
+            await app.viewModel.startNewConversation()
+            app.resumeListeningIfNeeded()
         }
     }
 
@@ -591,24 +576,22 @@ final class ConversationAppCoordinator {
         scenePhase == .active && isVoiceSettingsClosed && (allowWhileSleeping || !isSleeping)
     }
 
-    private func launchAction(allowWhileSleeping: Bool = false, _ operation: @escaping @MainActor () async -> Void) {
+    private func launchAction(allowWhileSleeping: Bool = false,
+                              _ operation: @escaping @MainActor (ConversationAppCoordinator) async -> Void) {
         guard permitsAction(allowWhileSleeping: allowWhileSleeping) else { return }
         actionCounter &+= 1
         let actionID = actionCounter
         let sceneGeneration = actionSceneGeneration
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer { self.actionTasks[actionID] = nil }
             await self.beforeActionOperation()
             guard !Task.isCancelled,
                   self.permitsAction(allowWhileSleeping: allowWhileSleeping),
-                  self.actionSceneGeneration == sceneGeneration else {
-                self.actionTasks[actionID] = nil
-                return
-            }
-            await operation()
+                  self.actionSceneGeneration == sceneGeneration else { return }
+            await operation(self)
             await self.completeConversationStartIfEligible()
             self.updateFaceEnvironment()
-            self.actionTasks[actionID] = nil
         }
         actionTasks[actionID] = task
     }

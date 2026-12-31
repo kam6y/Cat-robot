@@ -12,6 +12,7 @@ final class ManualRobotClock: RobotClock {
     private var waiters: [UUID: Waiter] = [:]
     /// Tasks currently sleeping on this clock. A periodic timer that is armed shows up as one.
     var pendingSleepCount: Int { waiters.count }
+    var nextDeadline: TimeInterval? { waiters.values.map(\.deadline).min() }
 
     func sleep(until deadline: TimeInterval) async throws {
         try Task.checkCancellation()

@@ -595,15 +595,11 @@ final class ConversationViewModel {
             || oldCapture != nil
             || oldClosing != nil
         if hadCapture {
-            segmentationTask?.cancel()
-            segmentationTask = nil
+            cancelSegmentationFlush()
             activeCaptureID = nil
             captureTask = nil
             closingTask = nil
-            captureIsClosing = false
-            closingTailSegments.removeAll(keepingCapacity: true)
-            segmenter = UtteranceSegmenter()
-            latestCaptureActivityAt = nil
+            resetCaptureBuffer()
             if let oldClosing {
                 await oldClosing.value
             } else {
@@ -649,9 +645,9 @@ final class ConversationViewModel {
             try await dependencies.audioSession.activate()
             guard isActiveOwner(owner),
                   !Task.isCancelled else { return }
-            await generateTypedReply(
+            await generateReply(
                 to: submitted,
-                shouldResumeVoice: shouldResumeVoice,
+                source: .typed(resumeVoice: shouldResumeVoice),
                 generation: generation,
                 turnID: turnID
             )
@@ -673,45 +669,26 @@ final class ConversationViewModel {
         }
     }
 
-    private func generateTypedReply(
-        to submitted: String,
-        shouldResumeVoice: Bool,
-        generation: UInt64,
-        turnID: UInt64
-    ) async {
-        let owner = ConversationTurnOwner.turn(generation: generation, turnID: turnID)
-        let trace = ReplyTrace(sink: dependencies.replyTraceSink, now: dependencies.now)
-        transition(to: .thinking)
-        playbackMouthSequence = SpeechMouthPoseSequence()
-        do {
-            _ = try await replyPlayback.run(prompt: submitted, trace: trace) { [weak self] update in
-                guard let self, self.isActiveOwner(owner), !Task.isCancelled else { return }
-                self.applyPlaybackUpdate(update)
-            }
-            guard isActiveOwner(owner), !Task.isCancelled else { return }
-            if shouldResumeVoice {
-                engagement.arm(at: dependencies.now())
-                wantsListening = true
-                do {
-                    try await startCapture(generation: generation, recognizerIsPrepared: false)
-                } catch {
-                    guard isActiveOwner(owner), !Task.isCancelled else { return }
-                    wantsListening = false
-                    await dependencies.recognizer.stop()
-                    await finishFailure(
-                        .publish(Self.serviceError(from: error)),
-                        origin: .turn(stopRecognizer: false),
-                        owner: owner
-                    )
-                }
-            } else {
-                await dependencies.audioSession.deactivate()
+    private func finishTypedReply(resumeVoice: Bool, generation: UInt64, owner: ConversationTurnOwner) async {
+        if resumeVoice {
+            engagement.arm(at: dependencies.now())
+            wantsListening = true
+            do {
+                try await startCapture(generation: generation, recognizerIsPrepared: false)
+            } catch {
                 guard isActiveOwner(owner), !Task.isCancelled else { return }
-                transition(to: .paused)
+                wantsListening = false
+                await dependencies.recognizer.stop()
+                await finishFailure(
+                    .publish(Self.serviceError(from: error)),
+                    origin: .turn(stopRecognizer: false),
+                    owner: owner
+                )
             }
-        } catch {
+        } else {
+            await dependencies.audioSession.deactivate()
             guard isActiveOwner(owner), !Task.isCancelled else { return }
-            await finishReplyFailure(error, owner: owner)
+            transition(to: .paused)
         }
     }
 
@@ -750,10 +727,7 @@ final class ConversationViewModel {
         captureCounter &+= 1
         let captureID = captureCounter
         activeCaptureID = captureID
-        captureIsClosing = false
-        closingTailSegments.removeAll(keepingCapacity: true)
-        segmenter = UtteranceSegmenter()
-        latestCaptureActivityAt = nil
+        resetCaptureBuffer()
         transition(to: .listening)
         viewState.provisionalTranscript = ""
 
@@ -836,17 +810,27 @@ final class ConversationViewModel {
         onPendingSpeechChange()
     }
 
-    private func synchronizeCaptureTimingWithSegmenter() {
-        guard !segmenter.hasActivity else { return }
+    private func resetCaptureBuffer() {
+        captureIsClosing = false
+        closingTailSegments.removeAll(keepingCapacity: true)
+        segmenter = UtteranceSegmenter()
+        latestCaptureActivityAt = nil
+    }
+
+    private func cancelSegmentationFlush() {
         segmentationTask?.cancel()
         segmentationTask = nil
+    }
+
+    private func synchronizeCaptureTimingWithSegmenter() {
+        guard !segmenter.hasActivity else { return }
+        cancelSegmentationFlush()
         latestCaptureActivityAt = nil
         onPendingSpeechChange()
     }
 
     private func presentUnrecognizedSpeechWhileListening() {
-        segmentationTask?.cancel()
-        segmentationTask = nil
+        cancelSegmentationFlush()
         segmenter = UtteranceSegmenter()
         latestCaptureActivityAt = nil
         viewState.provisionalTranscript = ""
@@ -889,8 +873,7 @@ final class ConversationViewModel {
 
         dependencies.motion.utteranceConfirmed()
         captureIsClosing = true
-        segmentationTask?.cancel()
-        segmentationTask = nil
+        cancelSegmentationFlush()
         turnCounter &+= 1
         let turnID = turnCounter
         activeTurnID = turnID
@@ -968,39 +951,61 @@ final class ConversationViewModel {
             await acknowledgeWakePhrase(generation: generation, turnID: turnID)
         case .accept(let accepted):
             onAddressedActivity()
-            await generateReply(to: accepted, generation: generation, turnID: turnID)
+            await generateReply(to: accepted, source: .voice, generation: generation, turnID: turnID)
         case .ignore:
             voiceLatency.cancel(reason: .noResponse, ifOwnedBy: .turn(generation: generation, turnID: turnID))
             await resumeCapture(generation: generation, turnID: turnID)
         }
     }
 
+    /// 入力の種類は聞き取りの再開とは独立。聞き取り中に送った文字も音声専用の操作を許可しない。
+    private enum ReplySource {
+        case voice
+        case typed(resumeVoice: Bool)
+
+        var isVoice: Bool {
+            if case .voice = self { return true }
+            return false
+        }
+    }
+
     private func generateReply(
-        to utterance: String,
+        to prompt: String,
+        source: ReplySource,
         generation: UInt64,
         turnID: UInt64
     ) async {
-        let trace = voiceLatency.trace
+        let owner = ConversationTurnOwner.turn(generation: generation, turnID: turnID)
+        // 文字入力では聞き取りを止めた後も、このターンが返事を所有する。
+        func ownsReply(_ model: ConversationViewModel) -> Bool {
+            switch source {
+            case .voice: model.isCurrent(generation, turnID: turnID)
+            case .typed: model.isActiveOwner(owner)
+            }
+        }
+        let trace = source.isVoice ? voiceLatency.trace : ReplyTrace(sink: dependencies.replyTraceSink, now: dependencies.now)
         transition(to: .thinking)
         playbackMouthSequence = SpeechMouthPoseSequence()
         do {
-            _ = try await replyPlayback.run(prompt: utterance, trace: trace, isVoice: true) { [weak self] update in
-                guard let self, self.isCurrent(generation, turnID: turnID), !Task.isCancelled else { return }
+            _ = try await replyPlayback.run(prompt: prompt, trace: trace, isVoice: source.isVoice) { [weak self] update in
+                guard let self, ownsReply(self), !Task.isCancelled else { return }
                 self.applyPlaybackUpdate(update)
-                switch update {
-                case .caption(let text) where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
-                    self.voiceLatency.recordFirstCaption(generation: generation, turnID: turnID)
-                case .speechStarted:
-                    self.voiceLatency.recordSpeechStarted(generation: generation, turnID: turnID)
-                default: break
+                if source.isVoice {
+                    self.voiceLatency.record(update, generation: generation, turnID: turnID)
                 }
             }
-            guard isCurrent(generation, turnID: turnID), !Task.isCancelled else { return }
+        } catch {
+            guard ownsReply(self), !Task.isCancelled else { return }
+            await finishReplyFailure(error, owner: owner)
+            return
+        }
+        guard ownsReply(self), !Task.isCancelled else { return }
+        switch source {
+        case .voice:
             engagement.arm(at: dependencies.now())
             await resumeCapture(generation: generation, turnID: turnID)
-        } catch {
-            guard isCurrent(generation, turnID: turnID), !Task.isCancelled else { return }
-            await finishReplyFailure(error, owner: .turn(generation: generation, turnID: turnID))
+        case .typed(let resumeVoice):
+            await finishTypedReply(resumeVoice: resumeVoice, generation: generation, owner: owner)
         }
     }
 
@@ -1102,8 +1107,7 @@ final class ConversationViewModel {
         voiceLatency.cancel(reason: .failure, ifOwnedBy: owner)
         wantsListening = false
         engagement.clear()
-        segmentationTask?.cancel()
-        segmentationTask = nil
+        cancelSegmentationFlush()
 
         let failureID = failureOwnership.begin()
         let cleanup = Task { @MainActor [weak self] in
@@ -1196,10 +1200,7 @@ final class ConversationViewModel {
                activeCaptureID == captureID {
                 activeCaptureID = nil
                 captureTask = nil
-                captureIsClosing = false
-                closingTailSegments.removeAll(keepingCapacity: true)
-                segmenter = UtteranceSegmenter()
-                latestCaptureActivityAt = nil
+                resetCaptureBuffer()
                 viewState.provisionalTranscript = ""
             }
             switch outcome {
@@ -1310,8 +1311,7 @@ final class ConversationViewModel {
     /// capture and closing are cancelled only when `cancelsCapture`, otherwise the
     /// caller ends them by stopping the recognizer.
     private func detachInFlightTasks(cancelsCapture: Bool) -> DetachedLifecycleTasks {
-        segmentationTask?.cancel()
-        segmentationTask = nil
+        cancelSegmentationFlush()
         let preflight = preflightTask
         preflightTask = nil
         preflightOwnership.invalidate()
@@ -1411,12 +1411,6 @@ final class ConversationViewModel {
     }
 
     private static func serviceError(from error: any Error) -> ConversationServiceError {
-        if let serviceError = error as? ConversationServiceError {
-            return serviceError
-        }
-        if error is CancellationError {
-            return .cancelled
-        }
-        return .modelGenerationFailed
+        ConversationServiceError(error, otherwise: .modelGenerationFailed)
     }
 }

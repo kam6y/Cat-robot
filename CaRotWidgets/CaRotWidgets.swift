@@ -45,18 +45,18 @@ private struct SleepingWidgetView: View {
 }
 
 private struct SleepingEntry: TimelineEntry {
-    let date: Date
+    let date = Date.now
 }
 
 /// 絵は変わらないので、更新を予約しない。
 private struct SleepingProvider: TimelineProvider {
-    func placeholder(in context: Context) -> SleepingEntry { SleepingEntry(date: .now) }
+    func placeholder(in context: Context) -> SleepingEntry { SleepingEntry() }
 
     func getSnapshot(in context: Context, completion: @escaping (SleepingEntry) -> Void) {
-        completion(SleepingEntry(date: .now))
+        completion(SleepingEntry())
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<SleepingEntry>) -> Void) {
-        completion(Timeline(entries: [SleepingEntry(date: .now)], policy: .never))
+        completion(Timeline(entries: [SleepingEntry()], policy: .never))
     }
 }
