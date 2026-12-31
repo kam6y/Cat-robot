@@ -43,10 +43,10 @@ final class FailureGuidanceTests: XCTestCase {
         origin == .preflight ? ConversationFailureGuidance.configuration : ConversationFailureGuidance.unreachable
     }
 
-    private func beginFailure(_ origin: Origin, memory: (any ConversationMemoryManaging)? = nil,
+    private func beginFailure(_ origin: Origin,
                               speechStartGate: ConversationTestGate? = nil,
                               speakerAutomaticallyFinishes: Bool = false) async -> (ConversationHarness, Task<Void, Never>) {
-        let harness = ConversationHarness(memory: memory, microphoneAllowed: origin != .typed,
+        let harness = ConversationHarness(microphoneAllowed: origin != .typed,
             modelAvailabilityResult: origin == .preflight ? .hermesUnauthorized : .available,
             replySnapshots: nil, speakerAutomaticallyFinishes: speakerAutomaticallyFinishes)
         await harness.speaker.setSpeechStartGate(speechStartGate)
@@ -172,7 +172,7 @@ final class FailureGuidanceTests: XCTestCase {
             for event in Event.allCases {
                 let gate = ConversationTestGate()
                 // Availability failure exits before memory. The memory gate therefore uses a restore failure.
-                let memory = FakeConversationMemoryManager(state: stage == "memory" ? .restoreFailed(.unavailable) : .ready,
+                let memory = FakeConversationMemoryManager(state: stage == "memory" ? .restoreFailed : .ready,
                     prepareGate: stage == "memory" ? gate : nil)
                 let harness = ConversationHarness(memory: memory,
                     modelAvailabilityResult: stage == "memory" ? .available : .hermesUnauthorized,
@@ -219,32 +219,24 @@ final class FailureGuidanceTests: XCTestCase {
         }
     }
 
-    func testNewConversationAndForgetDuringGuidanceStopSpeakerWithoutFailure() async {
-        for forget in [false, true] {
-            let memory = FakeConversationMemoryManager()
-            let (harness, turn) = await beginFailure(.voice, memory: memory)
-            let ready = await harness.waitUntil { harness.sut.viewState.memoryState == .ready }
-            let started = await guidanceStarted(harness, text: ConversationFailureGuidance.unreachable)
-            XCTAssertTrue(ready)
-            XCTAssertTrue(started)
-            let beforeStops = await harness.speaker.stopCount
-            let action = Task {
-                if forget { await harness.sut.forgetConversation() }
-                else { await harness.sut.startNewConversation() }
-            }
-            let stopped = await harness.waitUntil { await harness.speaker.stopCount > beforeStops }
-            XCTAssertTrue(stopped)
-            await completeSpeech(harness)
-            await action.value
-            await turn.value
-            let texts = await harness.speaker.texts, stops = await harness.speaker.stopCount
-            let forgets = await memory.forgets
-            XCTAssertEqual(texts, [ConversationFailureGuidance.unreachable])
-            XCTAssertGreaterThanOrEqual(stops, 1)
-            XCTAssertNil(harness.sut.viewState.errorMessage)
-            XCTAssertEqual(forgets, forget ? 1 : 0)
-            await harness.sut.shutdown()
-        }
+    func testNewConversationDuringGuidanceStopsSpeakerWithoutFailure() async {
+        let (harness, turn) = await beginFailure(.voice)
+        let ready = await harness.waitUntil { harness.sut.viewState.memoryState == .ready }
+        let started = await guidanceStarted(harness, text: ConversationFailureGuidance.unreachable)
+        XCTAssertTrue(ready)
+        XCTAssertTrue(started)
+        let beforeStops = await harness.speaker.stopCount
+        let action = Task { await harness.sut.startNewConversation() }
+        let stopped = await harness.waitUntil { await harness.speaker.stopCount > beforeStops }
+        XCTAssertTrue(stopped)
+        await completeSpeech(harness)
+        await action.value
+        await turn.value
+        let texts = await harness.speaker.texts, stops = await harness.speaker.stopCount
+        XCTAssertEqual(texts, [ConversationFailureGuidance.unreachable])
+        XCTAssertGreaterThanOrEqual(stops, 1)
+        XCTAssertNil(harness.sut.viewState.errorMessage)
+        await harness.sut.shutdown()
     }
 
     func testTypedSubmissionDuringGuidanceReplacesItWithoutStaleFailure() async {
@@ -324,14 +316,14 @@ final class FailureGuidanceTests: XCTestCase {
         await harness.sut.shutdown()
     }
 
-    func testUnsavedWarningDoesNotSpeak() async {
+    func testRestoreFailureUpdateDoesNotSpeakOverConversation() async {
         let memory = FakeConversationMemoryManager()
         let harness = ConversationHarness(memory: memory)
         await harness.completeUnengagedTurn("ねこ、質問", at: 0)
-        await memory.publish(.unsaved)
-        let unsaved = await harness.waitUntil { harness.sut.viewState.memoryState == .unsaved }
+        await memory.publish(.restoreFailed)
+        let failedRestore = await harness.waitUntil { harness.sut.viewState.memoryState == .restoreFailed }
         let texts = await harness.speaker.texts
-        XCTAssertTrue(unsaved)
+        XCTAssertTrue(failedRestore)
         XCTAssertFalse(texts.contains(ConversationFailureGuidance.memory))
         XCTAssertFalse(texts.contains(ConversationFailureGuidance.generationFailed))
         XCTAssertEqual(harness.sut.viewState.phase, .listening)
@@ -366,7 +358,7 @@ final class FailureGuidanceTests: XCTestCase {
         state.inactivity = .sleeping
         XCTAssertFalse(state.allowsTypedSubmission)
         state.inactivity = .awake
-        state.memoryState = .restoreFailed(.unavailable)
+        state.memoryState = .restoreFailed
         XCTAssertFalse(state.allowsTypedSubmission)
     }
 
@@ -479,7 +471,7 @@ final class FailureGuidanceTests: XCTestCase {
         for voice in [true, false] {
             for memoryFails in [false, true] {
                 for speechFails in [false, true] {
-                    let memory = FakeConversationMemoryManager(state: memoryFails ? .restoreFailed(.unavailable) : .ready)
+                    let memory = FakeConversationMemoryManager(state: memoryFails ? .restoreFailed : .ready)
                     let harness = ConversationHarness(memory: memory, microphoneAllowed: voice,
                         modelAvailabilityResult: memoryFails ? .available : .hermesUnauthorized,
                         speakerAutomaticallyFinishes: !speechFails)
@@ -503,7 +495,7 @@ final class FailureGuidanceTests: XCTestCase {
                     if !voice { XCTAssertFalse(harness.calls.values.contains(.requestMicrophone)) }
                     if memoryFails {
                         XCTAssertEqual(harness.sut.viewState.phase, .paused)
-                        XCTAssertEqual(harness.sut.viewState.memoryState, .restoreFailed(.unavailable))
+                        XCTAssertEqual(harness.sut.viewState.memoryState, .restoreFailed)
                         XCTAssertNil(harness.sut.viewState.errorMessage)
                         await harness.sut.retryMemoryOperation()
                         let restored = await memory.memoryState()

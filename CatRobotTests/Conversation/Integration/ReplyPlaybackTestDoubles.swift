@@ -5,7 +5,6 @@ import XCTest
 
 /// 返事の stream が通信失敗で終わる（Hermes に届かない）。
 struct UnreachableReply: ReplyGenerating {
-    func prewarm() async {}
     func reset() async {}
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { $0.finish(throwing: ConversationServiceError.modelUnreachable) }
@@ -21,7 +20,6 @@ actor ControlledReply: ReplyGenerating {
     let cancellation = ConversationTestGate()
     private(set) var resetCount = 0
     init(stablePrefix: Bool = true) { supportsStableReplyPrefix = stablePrefix }
-    func prewarm() async {}
     func reset() async { resetCount += 1 }
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
         let pair = AsyncThrowingStream<String, Error>.makeStream()

@@ -186,15 +186,14 @@ final class ConversationViewModelTests: XCTestCase {
     }
 
     func testSystemPausesClearTheUserPausePresentation() async {
-        for operation in ["scene", "newConversation", "forgetAll", "shutdown"] {
-            let h = ConversationHarness(memory: FakeConversationMemoryManager())
+        for operation in ["scene", "newConversation", "shutdown"] {
+            let h = ConversationHarness()
             await h.sut.startConversation()
             await h.sut.toggleListening()
             XCTAssertTrue(h.sut.viewState.isAwaitingTapToResume, operation)
             switch operation {
             case "scene": await h.sut.sceneBecameInactive()
             case "newConversation": await h.sut.startNewConversation()
-            case "forgetAll": await h.sut.forgetConversation()
             default: await h.sut.shutdown()
             }
             XCTAssertFalse(h.sut.viewState.isAwaitingTapToResume, operation)

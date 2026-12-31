@@ -1,13 +1,11 @@
 import Foundation
 
 enum ConversationMemoryError: Error, Equatable, Sendable {
-    case unavailable, unsupported
+    case unavailable
 }
 
 enum ConversationMemoryState: Equatable, Sendable {
-    case unsupported, unprepared, loading, ready, saving, unsaved
-    case restoreFailed(ConversationMemoryError)
-    case forgetting, forgetFailed(ConversationMemoryError)
+    case unprepared, ready, restoreFailed
 }
 
 protocol ConversationMemoryManaging: Sendable {
@@ -15,5 +13,4 @@ protocol ConversationMemoryManaging: Sendable {
     func memoryState() async -> ConversationMemoryState
     func memoryUpdates() async -> AsyncStream<ConversationMemoryState>
     func retryMemoryOperation() async throws
-    func forgetConversation() async throws
 }

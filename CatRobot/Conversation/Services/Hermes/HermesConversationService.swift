@@ -87,7 +87,6 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         guard !Task.isCancelled, refusalRevision(for: current) == revision else { return }
         rejectedConnections.removeAll { $0.connection == current }
     }
-    func prewarm() async {}
 
     /// 確定した返事だけを流す。確定前の文字は出さないが、早い動作と写真はどちらの出口でも同じに動く。
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
@@ -823,7 +822,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             guard snapshot.hasTurns else {
                 return (HermesSessionHistory(sessionID: snapshot.sessionID, messages: []), tipRevision)
             }
-            setState(.restoreFailed(.unavailable))
+            setState(.restoreFailed)
             throw ConversationMemoryError.unavailable
         } catch HermesClientError.unauthorized {
             noteRefusal(of: current)
@@ -836,7 +835,6 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
     }
 
     func memoryState() -> ConversationMemoryState { state }
-    func forgetConversation() async throws { throw ConversationMemoryError.unsupported }
     func retryMemoryOperation() async throws { prepared = false; setState(.unprepared); try await prepareMemory() }
 
     func memoryUpdates() -> AsyncStream<ConversationMemoryState> {

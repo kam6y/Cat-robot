@@ -76,7 +76,7 @@ enum ConversationAnnouncementPolicy {
     ) -> String? {
         if newState.isSleeping && !oldState.isSleeping { return newState.displayedActivityStatus }
         if oldState.memoryState != newState.memoryState,
-           let message = ConversationMemoryPresentation(state: newState.memoryState).message {
+           let message = newState.memoryPresentation.message {
             return message
         }
         if let notice = newState.memoryNotice, notice != oldState.memoryNotice { return notice }

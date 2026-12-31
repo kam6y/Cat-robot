@@ -12,7 +12,6 @@ final class PlaybackIntegrationHarness {
     let traces = RecordingReplyTraceSink()
     var recognizer: FakeSpeechRecognizer { infrastructure.recognizer }
     init(service: (any ReplyGenerating)? = nil,
-         memory: (any ConversationMemoryManaging)? = nil,
          speaker: ControlledSpeaker = ControlledSpeaker(), sentenceSpeaker: (any SentenceSpeechSpeaking)? = nil,
          motion: any RobotMotionControlling = NoopRobotMotionController(),
          expressions: any FaceExpressionControlling = NoopFaceExpressionController(),
@@ -26,7 +25,7 @@ final class PlaybackIntegrationHarness {
             reply: service ?? reply, speaker: sentenceSpeaker ?? speaker, audioSession: base.audio,
             latency: base.latency, replyTraceSink: traces, motion: motion,
             faceExpressions: expressions, look: look, replyTurnObserver: replyTurnObserver,
-            memory: memory ?? UnsupportedConversationMemoryManager(), wakePhrase: base.dependencies.wakePhrase,
+            memory: base.dependencies.memory, wakePhrase: base.dependencies.wakePhrase,
             now: { base.now.value }))
     }
     func waitForPhase(_ phase: ConversationPhase) async { await waitForState { $0.phase == phase } }

@@ -1380,10 +1380,7 @@ final class HermesConversationServiceTests: XCTestCase {
 
     /// 最初の run の event stream に、その run の文字の差分を流す（JSON は wire と同じく 1 行）。
     private static func streamed(_ text: String, cut: Int, run: String = "run-1") -> [String] {
-        [String(text.prefix(cut)), String(text.dropFirst(cut))].map { piece in
-            let data = try! JSONSerialization.data(withJSONObject: ["event": "message.delta", "run_id": run, "delta": piece])
-            return "data: " + String(decoding: data, as: UTF8.self)
-        }
+        [String(text.prefix(cut)), String(text.dropFirst(cut))].map { hermesDeltaLine($0, run: run) }
     }
 
     private func streamedTurn(_ streamedText: String, cut: Int, final: String,
@@ -1720,19 +1717,30 @@ final class HermesConversationServiceTests: XCTestCase {
         XCTAssertTrue(requests.isEmpty)
     }
 
-    func testAContinuedSessionThatHermesNoLongerHasIsReportedNotSilentlyReplaced() async throws {
-        let records = continued("catrobot-gone")
-        let server = FakeHermesServer(history: [Self.sessionNotFound])
+    func testRepeatedRestoreFailureKeepsTheSessionUntilTheUserStartsANewConversation() async throws {
+        let records = continued()
+        let server = FakeHermesServer(history: [Self.sessionNotFound, Self.sessionNotFound])
         let service = makeService(server, records: records, sessionIDs: ["catrobot-next"])
-        do { try await service.prepareMemory(); XCTFail("a lost session must be explicit") }
-        catch { XCTAssertEqual(error as? ConversationMemoryError, .unavailable) }
-        let failed = await service.memoryState()
-        XCTAssertEqual(failed, .restoreFailed(.unavailable))
+        for retry in [false, true] {
+            do {
+                if retry { try await service.retryMemoryOperation() }
+                else { try await service.prepareMemory() }
+                XCTFail("履歴を復旧できないときは、会話を勝手に切り替えない")
+            } catch {
+                XCTAssertEqual(error as? ConversationMemoryError, .unavailable)
+            }
+            let state = await service.memoryState()
+            let record = await records.record
+            XCTAssertEqual(state, .restoreFailed)
+            XCTAssertEqual(record?.sessionID, "catrobot-old")
+        }
         await service.reset()
+        let record = await records.record
+        let requests = await server.requests
         let state = await service.memoryState()
         XCTAssertEqual(state, .ready)
-        let record = await records.record
         XCTAssertEqual(record?.sessionID, "catrobot-next")
+        XCTAssertEqual(requests.map(\.method), ["GET", "GET"])
     }
 
     func testRetryingAFailedRestoreReadsTheHistoryAgain() async throws {
@@ -1831,7 +1839,7 @@ final class HermesConversationServiceTests: XCTestCase {
                 XCTAssertEqual(error as? ConversationMemoryError, .unavailable)
             }
             let state = await reconstructed.memoryState()
-            XCTAssertEqual(state, .restoreFailed(.unavailable))
+            XCTAssertEqual(state, .restoreFailed)
         }
     }
 
@@ -1853,19 +1861,6 @@ final class HermesConversationServiceTests: XCTestCase {
     }
 
     // MARK: - 記憶の操作
-
-    /// 会話の正本は Hermes。端末から Hermes の履歴は消さず、裏で session も切り替えない。
-    func testForgettingIsNotOfferedBecauseHermesKeepsTheConversation() async throws {
-        let records = continued()
-        let server = FakeHermesServer()
-        let service = makeService(server, records: records)
-        do { try await service.forgetConversation(); XCTFail("the phone cannot delete the Hermes history") }
-        catch { XCTAssertEqual(error as? ConversationMemoryError, .unsupported) }
-        let requests = await server.requests
-        XCTAssertTrue(requests.isEmpty)
-        let record = await records.record
-        XCTAssertEqual(record?.sessionID, "catrobot-old")
-    }
 
     func testMemoryUpdatesStartWithTheCurrentState() async throws {
         let service = makeService(FakeHermesServer())

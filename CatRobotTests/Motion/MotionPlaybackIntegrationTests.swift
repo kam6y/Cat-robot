@@ -7,7 +7,6 @@ actor ReservingMotionReply: ReplyGenerating {
     let motion: any RobotMotionControlling
     private(set) var scopes: [MotionTurnID?] = []
     init(base: ControlledReply, motion: any RobotMotionControlling) { self.base = base; self.motion = motion }
-    func prewarm() async {}
     func reset() async { await base.reset() }
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
         let turn = MotionTurnContext.current
@@ -23,7 +22,6 @@ actor ReservingFailingMotionReply: ReplyGenerating {
     private(set) var reservation: MotionReservationResult?
     private(set) var reservationCount = 0
     init(motion: any RobotMotionControlling) { self.motion = motion }
-    func prewarm() async {}
     func reset() async {}
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
         if let id = MotionTurnContext.current {

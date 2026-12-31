@@ -157,6 +157,14 @@ final class FaceConversationPresentationTests: XCTestCase {
         let keyField = try await reachableAccessibilityElement(in: host.view, identifier: ConversationSettingsIdentifier.hermesAPIKeyField.rawValue,
                                                                scrollingIn: detailScrollView(in: host.view))
         XCTAssertFalse((keyField?.element.accessibilityValue ?? "").contains("saved-secret-key"), "the saved key is never put back into the field")
+        let saved = try await reachableAccessibilityElement(in: host.view, label: "接続先とAPIキーを保存済みです。次の返事からこの設定を使います。",
+                                                           scrollingIn: detailScrollView(in: host.view))
+        XCTAssertNotNil(saved)
+        _ = try await fixture.connectionSettings.deleteKey(for: "https://hermes.test:8443")
+        let missing = try await reachableAccessibilityElement(in: host.view, label: "この接続先のAPIキーを確認できません。キーを入力して保存してください。",
+                                                             scrollingIn: detailScrollView(in: host.view))
+        XCTAssertNotNil(missing)
+        XCTAssertNil(accessibilityElement(in: host.view, label: "接続先とAPIキーを保存済みです。次の返事からこの設定を使います。"))
     }
 
     /// 会話の履歴は開くたびに Hermes から読む。読めなかったときは理由と「もう一度読み込む」を出し、押すと読み直す。
@@ -270,6 +278,9 @@ final class FaceConversationPresentationTests: XCTestCase {
             self.accessibilityElement(in: host.view, identifier: ConversationSettingsIdentifier.hermesEndpointField.rawValue) != nil
         }
         XCTAssertTrue(showsConnection, "「Hermes 接続を設定」で接続先の入力に進める")
+        let setup = try await reachableAccessibilityElement(in: host.view, label: "会話にはHermesの接続先とAPIキーが必要です。両方を入力して保存してください。",
+                                                           scrollingIn: detailScrollView(in: host.view))
+        XCTAssertNotNil(setup)
         let navigation = try XCTUnwrap(navigationController(in: host))
         XCTAssertEqual(navigation.viewControllers.count, 1, "2 列では右列を替えるだけで、画面を積まない")
     }
@@ -410,11 +421,8 @@ final class FaceConversationPresentationTests: XCTestCase {
         typed.showsTypedInput = true
         typed.typedText = "送信前の下書き"
         try await renderConversation(typed, name: "typed")
-        var unsaved = long
-        unsaved.memoryState = .unsaved
-        try await renderConversation(unsaved, name: "unsaved")
-        var restore = ConversationViewState.idle
-        restore.memoryState = .restoreFailed(.unavailable)
+        var restore = systemPaused
+        restore.memoryState = .restoreFailed
         try await renderConversation(restore, name: "restore")
         let failed = ConversationViewState.failed(error: .speechUnrecognized,
             message: "うまく聞き取れませんでした。もう一度話しかけるか、文字で入力してください。",
@@ -589,7 +597,7 @@ final class FaceConversationPresentationTests: XCTestCase {
         let changes: [(String, String?, ConversationMemoryState)] = [
             ("error-appears", "聞き取りを続けられませんでした", .ready),
             ("error-clears", nil, .ready),
-            ("memory-warning-appears", nil, .unsaved),
+            ("memory-warning-appears", nil, .restoreFailed),
             ("memory-warning-clears", nil, .ready)
         ]
         for (name, error, memory) in changes {
@@ -662,12 +670,30 @@ final class FaceConversationPresentationTests: XCTestCase {
         try await renderConversation(sleepingTyped, name: "inactivity-sleeping-typed-maximum-type", typeSize: .accessibility5)
     }
 
+    func testFailedRestoreAllowsWakingBeforeStartingANewConversation() async throws {
+        var state = ConversationViewState.idle
+        state.phase = .paused
+        state.memoryState = .restoreFailed
+        for sleeping in [true, false] {
+            state.inactivity = sleeping ? .sleeping : .awake
+            try await renderConversation(state, name: sleeping ? "restore-sleeping" : "restore-awake") { view in
+                let cat = try XCTUnwrap(accessibilityElement(in: view, identifier: "catListeningToggle"))
+                let start = try XCTUnwrap(accessibilityElement(in: view, label: "新しい会話を始める"))
+                let retry = try XCTUnwrap(accessibilityElement(in: view, label: "再試行"))
+                XCTAssertEqual(cat.accessibilityTraits.contains(.notEnabled), !sleeping)
+                XCTAssertEqual(start.accessibilityTraits.contains(.notEnabled), sleeping)
+                XCTAssertFalse(retry.accessibilityTraits.contains(.notEnabled))
+            }
+        }
+    }
+
     /// 最初の画面は標準の文字サイズなら横向き1画面に収まり、縦スクロールを使わない。
     func testOnboardingFitsWithoutScrollingAtStandardSize() async throws {
         let (window, host) = try await hostInWindow(OnboardingView(onStart: {}).environment(\.dynamicTypeSize, .large),
                                                     insets: Self.leftIslandInsets)
         defer { releaseWindow(window) }
         try capture(host.view, size: host.view.bounds.size, name: "onboarding-standard")
+        XCTAssertNotNil(accessibilityElement(in: host.view, label: "AIの返事は間違うことがあります。利用料金は接続先の契約によって異なります"))
         if let scroll = firstScrollView(in: host.view) {
             let visibleHeight = scroll.bounds.height - scroll.adjustedContentInset.top - scroll.adjustedContentInset.bottom
             XCTAssertLessThanOrEqual(scroll.contentSize.height, visibleHeight + 0.5,

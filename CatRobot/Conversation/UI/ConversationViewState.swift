@@ -78,7 +78,7 @@ enum ConversationStatusChip: String, CaseIterable, Sendable {
 struct ConversationViewState: Equatable, Sendable {
     static let standbyStatus = "待機中・タップで起こす"
     var robotStatus: RobotConnectionStatus? = nil
-    var memoryState: ConversationMemoryState = .unsupported
+    var memoryState: ConversationMemoryState = .unprepared
     var memoryNotice: String? = nil
     var heldExpression: FaceExpression? = nil
     var isLooking = false

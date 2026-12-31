@@ -57,7 +57,7 @@ final class LookCoordinator: LookControlling {
                 let snapshot = try await task.value
                 guard !Task.isCancelled, isCurrent(id), request?.id == token,
                       camera.isSnapshotValid(snapshot) else { throw CameraSnapshotError.cancelled }
-                // Keep ownership and the indication until the Tool has resumed and validated the handoff.
+                // Keep ownership and the indication until the caller has resumed and validated the handoff.
                 deliveredSnapshotID = snapshot.id
                 return snapshot
             } catch {
@@ -83,7 +83,7 @@ final class LookCoordinator: LookControlling {
 
     func speechStarted(_ id: MotionTurnID) {
         guard turn == id else { return }
-        // Earlier streamed speech must not erase a look still awaiting camera/Tool handoff.
+        // Earlier streamed speech must not erase a look still awaiting camera handoff.
         if request == nil { isLooking = false }
     }
     func speechFinished(_ id: MotionTurnID) {}

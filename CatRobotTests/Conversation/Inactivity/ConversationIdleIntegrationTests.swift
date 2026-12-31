@@ -386,12 +386,15 @@ final class ConversationIdleIntegrationTests: XCTestCase {
         await h.sut.shutdown()
     }
 
-    func testSaveRetryWhileSleepingSavesWithoutWaking() async {
-        let memory = FakeConversationMemoryManager(state: .unsaved)
+    func testRestoreRetryWhileSleepingDoesNotWake() async {
+        let memory = FakeConversationMemoryManager()
         let h = ConversationHarness(memory: memory), clock = ManualRobotClock()
         let app = app(h, clock: clock)
         app.beginConversation(); await app.waitForOperations()
         await clock.advance(by: 600); await app.waitForOperations()
+        await memory.publish(.restoreFailed)
+        let blocked = await h.waitUntil { h.sut.viewState.memoryPresentation.blocksConversation }
+        XCTAssertTrue(blocked)
         app.makeActions(openSettings: {}).retryMemory(); await app.waitForOperations()
         XCTAssertEqual(h.sut.viewState.memoryState, .ready)
         XCTAssertEqual(app.inactivity.state, .sleeping)

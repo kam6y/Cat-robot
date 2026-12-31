@@ -572,7 +572,7 @@ final class RobotLink: RobotLinkControlling {
             let mayReplaceOwned = mayReplaceAutomatic
                 && (priority == .tracking || snapshot.automaticWrite?.priority == .idleMotion)
             guard mayReplaceOwned || (atRest && !automaticMotionBlockedUntilRest) else { return false }
-            // Never replace a manual/tool command still waiting for BLE capacity.
+            // Never replace a manual or reply command still waiting for BLE capacity.
             guard !hasQueuedMotion(where: { $0 != priority }) else { return false }
         }
         switch command {

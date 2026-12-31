@@ -8,12 +8,11 @@ private actor LookingReply: ReplyGenerating {
     private(set) var scopes: [MotionTurnID?] = []
     private(set) var imageCount = 0
     init(look: any LookControlling) { self.look = look }
-    func prewarm() async {}
     func reset() async { await base.reset() }
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
         scopes.append(MotionTurnContext.current)
-        let output = try await LookTool(look: look).call(arguments: .init(purpose: "目の前を確認"))
-        if output.image != nil { imageCount += 1 }
+        let output = try await RobotDeviceActionPerformer(motion: NoopRobotMotionController(), look: look).perform(.photo)
+        if output.jpeg != nil { imageCount += 1 }
         return try await base.streamReply(to: utterance)
     }
 }
@@ -208,15 +207,14 @@ private actor FailingThenSpeakingLookReply: ReplyGenerating {
     private(set) var receivedImage = false
     private var replies = 0
     init(look: any LookControlling) { self.look = look }
-    func prewarm() async {}
     func reset() async {}
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
         replies += 1
         guard replies == 1 else {
             return AsyncThrowingStream { $0.yield("もう一度話せるよ。"); $0.finish() }
         }
-        let output = try await LookTool(look: look).call(arguments: .init(purpose: "確認"))
-        receivedImage = output.image != nil
+        let output = try await RobotDeviceActionPerformer(motion: NoopRobotMotionController(), look: look).perform(.photo)
+        receivedImage = output.jpeg != nil
         return AsyncThrowingStream { $0.finish(throwing: ConversationServiceError.modelUnreachable) }
     }
 }

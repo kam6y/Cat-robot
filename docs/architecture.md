@@ -13,7 +13,7 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 
 ## 組み立て
 
-- **`ConversationComposition.live`**（App）: 本番の依存関係を 1 か所で組み立てる。組み立ての時点では、通信・マイクの起動・モデルの生成・記憶の読み書き・Keychain の読み出しをしない。返事・可否・記憶・履歴画面に同じ `HermesConversationService` を 1 つ渡す。
+- **`ConversationComposition.live`**（App）: 本番の依存関係を 1 か所で組み立てる。組み立ての時点では、通信・マイクの起動・モデルの生成・前の会話の読み書き・Keychain の読み出しをしない。返事・可否・前の会話の復旧・履歴画面に同じ `HermesConversationService` を 1 つ渡す。
 - **`AppRootView(composition:onboardingSettings:)`**（App）: composition の全 field を、そのまま既存の init へ渡す。
 - **ドックと手動起動**　`WakeOnDockIntent` が `DockConnection` で選択中の個体の接続だけを照会する。明示切断後は `RobotPreferences.dockWakeSuppressed` で抑止する。`CaRotWidgets` 拡張は寝顔とコントロールの表示だけを受け持つ。寝顔のタップ、コントロールの `OpenCaRotIntent`、ショートカットの `WakeCaRotIntent` はどれも手動起動になる。`OpenCaRotIntent` は型だけを拡張と共有し、`perform()` は本体側に置く。
 - **`WakeRequest`**　前面への移行中に起動要求を保持する。アプリが前面になったときだけ `ConversationAppCoordinator` が受け取り、ドックの場合は同じ接続を再確認する。起動時は `RobotLink` が2秒間、自動動作の予約と送信を止める。
@@ -24,7 +24,7 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
     - scene ごとの制御モード（`sceneControlMode`）は、設定画面のモードを設定した後に読む。
     - 設定・履歴からの復帰（`resumeAfterSettings`）は、settingsDidClose → 制御の更新 → wake lock → 聞き取りの再開、の順。
     - 操作を始めてよいかの判定（`permitsAction`）は、Task の中でも cancel の確認の後、scene の世代の確認の前に行う。
-- **`ConversationDependencies`**: ViewModel が外部とつながる境界。認識、返答、話者、audio session、記憶、首、表情、視線、計測、時計、テスト用の checkpoint がすべてここを通る。
+- **`ConversationDependencies`**: ViewModel が外部とつながる境界。認識、返答、話者、audio session、前の会話の復旧、首、表情、視線、計測、時計、テスト用の checkpoint がすべてここを通る。
 
 ## 会話
 
@@ -33,11 +33,11 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
   - 聞き取りと発話の区切り（`UtteranceSegmenter`）
   - 宛先の判定（`AddresseePolicy`、`EngagementWindow`）
   - 返答の再生の起動と、呼びかけの言葉だけの発話への定型句「なあに？」の発話（Hermes には送らない）
-  - 失敗の後始末（定型文の読み上げを含む）と、記憶の操作
+  - 失敗の後始末（定型文の読み上げを含む）、前の会話の復旧と新しい会話への切り替え
 - **`ConversationViewState`**: 表示状態を表す値型。
   - `enter(_:caption:)` は phase ごとの口の形と状態文言の表で、この表はここにしかない。
   - 失敗の表示は `presentFailure` が持つ。定型文の読み上げ中は `isSpeakingFailureGuidance` が立ち、phase が speaking のまま文字入力だけを受け付ける（`allowsTypedSubmission`）。
-  - 記憶の表示値は `memoryPresentation`（計算 property で、cache しない）から読む。
+  - 前の会話の復旧状態は `memoryPresentation` から読む。`restoreFailed` のときだけ復旧カードに「再試行」と「新しい会話を始める」を表示する。自動待機中は再試行できる。会話を切り替えるには猫をタップして起こす。復旧失敗中は起こしても聞き取りを開始しない。
 - **`VoiceTurnLatencyRecorder`**: 音声ターン 1 回分の latency token と `ReplyTrace` を持つ。記録と終了は、所有者（世代・ターン・キャプチャ）が一致したときだけ行う。
   - 所有者（`ConversationTurnOwner`）による取り消しと ViewModel の失敗処理は、同じ `isOwned` の判定を使う。shutdown 中かどうかの確認は ViewModel 側に残す。milestone の記録は、従来どおり世代とターンを直接照合する。
 - **`ReplyPlaybackCoordinator`**: 1 回の返答の生成と再生を、1 つの所有タスクとしてまとめて待つ（join）。
@@ -57,15 +57,15 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 
 ## 返答と会話の記録（Hermes）
 
-- **`HermesConversationService`**: 通常の返事・会話の続き・履歴の正本を Hermes に置く adapter。返事（`MotionReplyGenerator` の内側）・可否・記憶・履歴画面を 1 つのインスタンスが受け持つ（別々に作ると「新しい会話」が記憶の失敗を消せない）。
-  - ターンごとに `HermesConnectionSettings.connection()` を読む。未設定は `.hermesNotConfigured`、401 は `.hermesUnauthorized`。返事・後始末・stop・履歴のどの要求の 401 でも同じ接続の拒否として覚え、その接続では明示の確認のほかは何も送らない（返事・記憶の準備・履歴画面は送らずに `.hermesUnauthorized`）。拒否は接続ごとに覚えるので、キーを替えた後に前のキーへ遅れて届いた 401 は前のキーだけを拒否にし、今のキーの記録を変えない（そのターンはそれ以上送らずに終える）。どの要求も出す直前にその要求の接続の拒否を確かめるので、「新しい会話」の後に前の worker へ届いた 401 のあとは、並行する新しい worker も再送・照会・後始末・stop・履歴を送らない（run id と受付の分からない送信の記録は残す）。別のキーを保存すれば次のターンから使う。同じキーは、会話画面の「もう一度確認」（`retryRecovery` → 開始の preflight の最初、同じ世代の中）でだけ `recheckAvailability()` が認証付きの `GET /v1/capabilities` を 1 回送って確かめ直す。確かな 401 と取り消された確認は拒否のまま、届かなかった確認は拒否を外して次のターンの答えに任せる。session・端末の記録・履歴は変えない。
+- **`HermesConversationService`**: 通常の返事・会話の続き・履歴の正本を Hermes に置く adapter。返事（`MotionReplyGenerator` の内側）・可否・会話の復旧・履歴画面を 1 つのインスタンスが受け持つ（別々に作ると「新しい会話」を選んでも復旧エラーが残る）。
+  - ターンごとに `HermesConnectionSettings.connection()` を読む。未設定は `.hermesNotConfigured`、401 は `.hermesUnauthorized`。返事・後始末・stop・履歴のどの要求の 401 でも同じ接続の拒否として覚え、その接続では明示の確認のほかは何も送らない（返事・前の会話の復旧・履歴画面は送らずに `.hermesUnauthorized`）。拒否は接続ごとに覚えるので、キーを替えた後に前のキーへ遅れて届いた 401 は前のキーだけを拒否にし、今のキーの記録を変えない（そのターンはそれ以上送らずに終える）。どの要求も出す直前にその要求の接続の拒否を確かめるので、「新しい会話」の後に前の worker へ届いた 401 のあとは、並行する新しい worker も再送・照会・後始末・stop・履歴を送らない（run id と受付の分からない送信の記録は残す）。別のキーを保存すれば次のターンから使う。同じキーは、会話画面の「もう一度確認」（`retryRecovery` → 開始の preflight の最初、同じ世代の中）でだけ `recheckAvailability()` が認証付きの `GET /v1/capabilities` を 1 回送って確かめ直す。確かな 401 と取り消された確認は拒否のまま、届かなかった確認は拒否を外して次のターンの答えに任せる。session・端末の記録・履歴は変えない。
   - `POST /v1/runs`（明示 session、ターンごとに固定した Idempotency-Key と同じ body で再送。モデルと effort は `runOptions(origin)` をターンの初めに 1 回だけ読んで `HermesReplyOperation` に固定し、`model`・`provider`・`model_options.reasoning` で送る。既定なら body は変えない）→ `GET /v1/runs/{id}` で状態と返事を取得。並行して `GET /v1/runs/{id}/events` を開き、対象 run の終端や承認待ちの通知で次の照会を早める。通知を使えない接続では 0.5 秒間隔で照会する。同じ run の連続した `message.delta` から本文を取り出し、一文ずつ読み上げへ渡す。途中出力を利用できない場合は最終出力を使う（2,000 文字までの最後の文末で切る。今回の発話は 4,000 文字まで）。
   - 送る `input` は発話の文字そのまま。履歴の行も届いた文字のまま表示し、以前の版の聞き返しの記録も展開しない（聞き返しは 2026-11-26 に撤去した）。
   - 取消は端末の世代を先に無効化し、run id が分かれば `POST /v1/runs/{id}/stop`。遅れて届いた結果は採用しない。stop の応答や切断を終了とみなさず、終端を確かめるまで run id を記録に残し、次のターンの前に stop と 1 回の照会で確かめる（ターンは待たせない）。
   - 端末に残すのは識別子だけ（`HermesSessionRecord`: origin、session id、受付済みの有無、受付が分からない送信、終端未確認の run id、先行送信した写真の結果を履歴から除くための識別子）。会話の本文は保存しない。
   - 「新しい会話を始める」は新しい session id へ切り替えるだけ。Hermes 側の削除・忘却や、前の run の停止の成功を意味しない。
   - installed Hermes で終わらない（unknown の）run は、同じ session の後続を止める。端末は自動で resolve しない。返事の期限切れ（`.replyTimedOut`: 受付の分からない送信のまま、または受け付けられた run が終わらないまま期限を過ぎた）の表示から「新しい会話を始める」で抜ける。通信断や Hermes の 429・503（`.modelUnreachable`）では続けられる会話を捨てさせないので、この出口を出さない。
-  - 通常の返事は 1 run で完了する。先頭の端末操作の行がそろうと、`HermesDeviceActions` が指示された首・表情をその場で開始する。撮影指示があれば、取得結果と任意の JPEG 1 枚を同じ session の 2 回目の run に送り、その答えを読み上げる。画像の送信は 1 回目の完了前から始められる。同じ指示を最終出力でも受けた場合は実行済みの操作を引き継ぐ。再送には同じ入力とキーを使い、撮影を繰り返さない。
+  - 通常の返事は 1 run で完了する。先頭の端末操作の行がそろうと、`HermesDeviceActions` が指示を読み取り、`RobotDeviceActionPerformer` がその返事のターンで首振りや表情の変更を始める。撮影指示があれば、取得結果と任意の JPEG 1 枚を同じ session の 2 回目の run に送り、その答えを読み上げる。画像の送信は 1 回目の完了前から始められる。同じ指示を最終出力でも受けた場合は実行済みの操作を引き継ぐ。再送には同じ入力とキーを使い、撮影を繰り返さない。
 - **`HermesConnectionSettings`**: 接続先は https の root だけ（userinfo・path・query・fragment・IPv6 リテラルは拒否、scheme と host は小文字、443 は省く）を UserDefaults、API キーは Keychain（service `com.kamby.CatRobot.hermes`、account = origin）に置く。保存は「確かめる → キーをその origin へ → URL」の順で、キーを保存できなければ前の設定を残す。別の origin へ前のキーを送らない。通信は `HermesURLSessionTransport`（OS 標準の証明書の確認、redirect を追わない、cookie と cache なし）。
   - `models`（`HermesModelSettings`）: 設定の「返答モデル」で選ぶモデルと effort。候補は `HermesRunClient.modelCatalog`（`GET /api/model/options?include_unconfigured=false`、明示の再取得だけ `refresh=true`。ほかの一覧には切り替えない）を、返事と同じ transport で読む（`ConversationComposition.live` が共有する）。未認証の行・`unavailable_models`・空の行は除き、既定の行は `is_current` か `aliases` で解く（custom provider の `custom:<key>`）。effort は Hermes の標準の段階とオフで、`capabilities[model].reasoning == false` なら出さず、`can_disable_reasoning == false` ならオフを出さない（Hermes はモデルごとの段階を返さない）。選択は origin ごとに UserDefaults（`hermesRunOptions.<origin>`）。接続先かキーを保存・削除したら前の候補と読み込み中の結果を捨てる。通常取得の候補に無いモデルは保持し、手動で再取得した候補にも無いモデルは既定に戻し、401 を受けた接続は明示の再取得かキーの変更まで自動で読み直さない（会話の拒否の記録には触れない）。
 - **声の宛先判定**は端末の中だけで行い、そのための通信はしません。`AddresseePolicy` は間投詞だけの発話を捨て、設定の呼びかけの言葉（`SpeechVoiceSettings.wakePhrase`、初期値「キャロット」）を発話の単語の区切りに沿って、文の頭・途中・最後のどこでも照合します（読みに直して比べるので「きゃろっと」の書き起こしにも一致し、単語の途中だけの一致は除く）。言葉だけなら `.wakeOnly`、言葉を含むか、顔が向いているか、会話継続窓の中なら全文で `.accept`、それ以外は `.ignore` で、捨てた発話はどこにも送りません。
@@ -124,7 +124,7 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 - **`ConversationTurnOwner`**（lifecycle / turn / capture）: 失敗の後始末と計測の取り消しは、所有者が一致したときだけ行う。古い所有者が新しいターンの計測や trace を終わらせることはない。
 - **操作の意図**: 前の後始末を待っている間に、後から開始・文字入力・一時停止が来たら、先に来た操作は取りやめる（`awaitTaskKeepingIntent`）。
 - **cancel と join の順序**:
-  - **失敗の終了**: 返答・文字入力・開始前の確認・聞き取りのどの失敗も `finishFailure` を通る。(1) 同期部で聞き取りの意図を消し、`failureCleanupTask` を最初の await より前に登録する。その Task が (2) 再生の join と、起点が認識を使っていれば認識の停止 → (3) 定型文があり所有者が一致していて audio session が未起動なら、話者と audio session の準備 → (4) 所有者が一致していれば phase を speaking にし、開始前も取り消せる子 Task で定型文を読み上げる（所有を失うと話者の停止より前に子だけを取り消し、後始末の Task は子を待ってから続行する） → (5) 話者の停止、audio session を起動していれば（音声の会話から引き継いだ場合と、起動を試みて失敗した場合を含む）その解除 → (6) 所有者が一致していれば失敗の表示（記憶の失敗なら paused）、の順で行う。所有者が変わると (3)(4) の新しい案内と (6) の表示は行わないが、(5) の停止・解除は必ず行う。後始末はこの Task だけが行うので、操作が重なっても `deactivate` は 1 回で、遅れて `activate` や読み上げが始まらない。
+  - **失敗の終了**: 返答・文字入力・開始前の確認・聞き取りのどの失敗も `finishFailure` を通る。(1) 同期部で聞き取りの意図を消し、`failureCleanupTask` を最初の await より前に登録する。その Task が (2) 再生の join と、起点が認識を使っていれば認識の停止 → (3) 定型文があり所有者が一致していて audio session が未起動なら、話者と audio session の準備 → (4) 所有者が一致していれば phase を speaking にし、開始前も取り消せる子 Task で定型文を読み上げる（所有を失うと話者の停止より前に子だけを取り消し、後始末の Task は子を待ってから続行する） → (5) 話者の停止、audio session を起動していれば（音声の会話から引き継いだ場合と、起動を試みて失敗した場合を含む）その解除 → (6) 所有者が一致していれば失敗の表示（会話の復旧失敗なら paused）、の順で行う。所有者が変わると (3)(4) の新しい案内と (6) の表示は行わないが、(5) の停止・解除は必ず行う。後始末はこの Task だけが行うので、操作が重なっても `deactivate` は 1 回で、遅れて `activate` や読み上げが始まらない。
   - **一時停止**: まず世代を進めて paused を表示し、その後で実行中の作業を切り離す。そこから先は状況で二通り。
     - 通常: 再生の join → 話者の停止 → 認識の停止 → キャプチャ・区切り・ターンの join → audio session の解除。
     - 失敗の後始末の最中: 再生の join と話者の停止を行ってから `failureCleanupTask` を待つ（読み上げ中の定型文はここで止まり、その失敗の表示は出さない）。キャプチャと区切りの確定作業は cancel してから join する。
@@ -145,6 +145,7 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 | 会話の状態機械 | `ConversationViewModelTests`、`ConversationRecoveryTests`、`ConversationAutoResumeTests`、`ConversationNewSessionTests`、`ConversationMemoryIntegrationTests`、`ConversationIdleIntegrationTests`、`FailureGuidanceTests`（失敗の定型文と後始末） |
 | 再生と計測 | `SentenceReplyPlaybackTests`、`ReplyPlaybackCoordinatorTests`、`ReplyPlaybackIntegrationTests`、`ConversationLatencyTests`、`ReplyTraceTests`、`VoiceTurnLatencyRecorderTests` |
 | 表示と VoiceOver | `ConversationViewStateTests`、`ConversationAccessibilityTests`、`FaceConversationPresentationTests` |
+| Hermes の端末操作 | `HermesDeviceActionsTests`、`HermesDeviceTurnTests`、`DeviceNeckActionTests`、`DeviceExpressionActionTests`、`DeviceLookActionTests` |
 | 首と追尾 | `MotionCoordinatorTests`、`FaceTrackingMotionTests`、`RobotLinkTests`、`RobotLifecycleIntegrationTests`、`RobotProtocolTests` |
 | 実機専用（通常のテストではスキップ） | `scripts/run_hermes_conversation_live_test.py`（Debug 専用。Hermes の隔離 profile と Mac の LAN relay、偽の radio とカメラ。手順は `scripts/hermes-conversation-live-test.md`）、`SupertonicIntegrationDeviceTests` scheme と `scripts/run_supertonic_integration_device_test.sh`、`scripts/run_robot_motion_device_test.sh`（7 動作×3 強度。首が見える状態で実行する） |
 | プロジェクト生成の契約 | `ruby scripts/generate_project.rb && ruby scripts/test_generate_project.rb`（pbxproj と共有 scheme は直接編集しない） |

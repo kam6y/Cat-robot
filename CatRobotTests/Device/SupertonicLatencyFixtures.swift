@@ -18,7 +18,6 @@ struct SupertonicLatencyFixture {
 struct FixedIntegrationReply: ReplyGenerating {
     let text: String
     var supportsStableReplyPrefix: Bool { true }
-    func prewarm() async {}
     func reset() async {}
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { $0.yield(text); $0.finish() }

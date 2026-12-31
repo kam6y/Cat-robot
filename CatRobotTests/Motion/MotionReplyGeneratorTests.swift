@@ -9,7 +9,6 @@ func collectMotionSnapshots(_ stream: AsyncThrowingStream<String, Error>) async 
 }
 
 struct FailingMotionReply: ReplyGenerating {
-    func prewarm() async {}
     func reset() async {}
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
         throw ConversationServiceError.modelGenerationFailed

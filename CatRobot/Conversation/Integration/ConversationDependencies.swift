@@ -43,7 +43,7 @@ struct ConversationDependencies: Sendable {
         faceExpressions: any FaceExpressionControlling = NoopFaceExpressionController(),
         look: any LookControlling = NoopLookController(),
         replyTurnObserver: (any ReplyTurnObserving)? = nil,
-        memory: any ConversationMemoryManaging = UnsupportedConversationMemoryManager(),
+        memory: any ConversationMemoryManaging,
         addresseePolicy: AddresseePolicy = AddresseePolicy(),
         wakePhrase: @escaping @MainActor @Sendable () -> String = { AddresseePolicy.defaultWakePhrase },
         isFacingScreen: @escaping @MainActor @Sendable () -> Bool = { false },

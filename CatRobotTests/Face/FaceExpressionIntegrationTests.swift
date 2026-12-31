@@ -1,4 +1,3 @@
-import FoundationModels
 import XCTest
 @testable import CatRobot
 
@@ -14,32 +13,35 @@ actor FaceReservingReply: ReplyGenerating {
          motion: any RobotMotionControlling, holdSeconds: Int = 8) {
         self.base = base; self.expressions = expressions; self.motion = motion; self.holdSeconds = holdSeconds
     }
-    func prewarm() async {}
     func reset() async { await base.reset() }
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
-        scopes.append(MotionTurnContext.current)
-        _ = try await ExpressTool(expressions: expressions).call(arguments: .init(expression: "happy", hold_seconds: holdSeconds))
-        _ = try await MoveHeadTool(motion: motion).call(arguments: .init(gesture: "nod", intensity: "small", repeats: 1))
+        let turn = MotionTurnContext.current
+        scopes.append(turn)
+        if let turn {
+            _ = await expressions.reserve(.init(expression: .happy, holdSeconds: holdSeconds), for: turn)
+            _ = await motion.reserve(.init(gesture: .nod, intensity: .small, repeats: 1), for: turn)
+        }
         return try await base.streamReply(to: utterance)
     }
 }
 
-/// 返事の途中で express を予約してから、通信失敗で終わる返事。
+/// 返事の途中で表情を予約してから、通信失敗で終わる返事。
 private actor FailingFaceReply: ReplyGenerating {
     let expressions: any FaceExpressionControlling
-    private(set) var reservation = ""
+    private(set) var reservation: FaceExpressionReservationResult?
     init(expressions: any FaceExpressionControlling) { self.expressions = expressions }
-    func prewarm() async {}
     func reset() async {}
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
-        reservation = try await ExpressTool(expressions: expressions).call(arguments: .init(expression: "happy", hold_seconds: 8))
+        if let turn = MotionTurnContext.current {
+            reservation = await expressions.reserve(.init(expression: .happy, holdSeconds: 8), for: turn)
+        }
         return AsyncThrowingStream { $0.finish(throwing: ConversationServiceError.modelUnreachable) }
     }
 }
 
 @MainActor
 final class FaceExpressionIntegrationTests: XCTestCase {
-    func testExpressAndMoveHeadShareTurnAndReleaseOnceForVoiceAndTypedReplies() async {
+    func testExpressionAndNeckShareTurnAndReleaseOnceForVoiceAndTypedReplies() async {
         for voice in [false, true] {
             let h = FaceExpressionHarness(), motion = MotionControllerSpy(), base = ControlledReply()
             let observer = ReplyTurnMulticaster([motion, h.sut])
@@ -154,7 +156,7 @@ final class FaceExpressionIntegrationTests: XCTestCase {
         await speaker.complete()
         await turn.value
         let reservation = await primary.reservation
-        XCTAssertTrue(reservation.contains("予約しました"))
+        XCTAssertEqual(reservation, .reserved)
         XCTAssertNil(h.sut.heldExpression)
         XCTAssertEqual(playback.viewModel.viewState.phase, .failed(.modelUnreachable))
         XCTAssertEqual(motion.begins.count, 1)
@@ -229,31 +231,5 @@ final class FaceExpressionIntegrationTests: XCTestCase {
         h.sut.speechStarted(turn)
         XCTAssertNil(h.sut.heldExpression)
         await playback.viewModel.shutdown()
-    }
-
-    func testRealSDKPreservesHoldSecondsAndRejectsOldMissingAndCancelledScopes() async throws {
-        let h = FaceExpressionHarness(), turn = h.begin()
-        let model = ToolProbeLanguageModel(toolName: "express", argumentsJSON: "{\"expression\":\"happy\",\"hold_seconds\":8}")
-        let session = LanguageModelSession(model: model, tools: [ExpressTool(expressions: h.sut)])
-        _ = try await MotionTurnContext.$current.withValue(turn) { try await session.respond(to: "first") }
-        XCTAssertNil(h.sut.heldExpression)
-        h.sut.speechStarted(turn)
-        await h.clock.advance(by: 7.99)
-        XCTAssertEqual(h.sut.heldExpression, .happy)
-        await h.clock.advance(by: 0.01)
-        XCTAssertNil(h.sut.heldExpression)
-        let next = h.begin()
-        _ = try await MotionTurnContext.$current.withValue(turn) { try await session.respond(to: "old") }
-        _ = try await session.respond(to: "unscoped")
-        h.sut.speechStarted(next)
-        XCTAssertNil(h.sut.heldExpression)
-        let cancelledTurn = h.begin()
-        let cancelled = Task {
-            try await MotionTurnContext.$current.withValue(cancelledTurn) { try await session.respond(to: "cancelled") }
-        }
-        cancelled.cancel()
-        _ = await cancelled.result
-        h.sut.speechStarted(cancelledTurn)
-        XCTAssertNil(h.sut.heldExpression)
     }
 }
