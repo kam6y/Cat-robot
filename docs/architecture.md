@@ -15,6 +15,8 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 
 - **`ConversationComposition.live`**（App）: 本番の依存関係を 1 か所で組み立てる。組み立ての時点では、通信・マイクの起動・モデルの生成・記憶の読み書き・Keychain の読み出しをしない。返事・可否・記憶・履歴画面に同じ `HermesConversationService` を 1 つ渡す。
 - **`AppRootView(composition:onboardingSettings:)`**（App）: composition の全 field を、そのまま既存の init へ渡す。
+- **ドックと手動起動**　`WakeOnDockIntent` が `DockConnection` で選択中の個体の接続だけを照会する。明示切断後は `RobotPreferences.dockWakeSuppressed` で抑止する。`CaRotWidgets` 拡張は寝顔とコントロールの表示だけを受け持つ。寝顔のタップ、コントロールの `OpenCaRotIntent`、ショートカットの `WakeCaRotIntent` はどれも手動起動になる。`OpenCaRotIntent` は型だけを拡張と共有し、`perform()` は本体側に置く。
+- **`WakeRequest`**　前面への移行中に起動要求を保持する。アプリが前面になったときだけ `ConversationAppCoordinator` が受け取り、ドックの場合は同じ接続を再確認する。起動時は `RobotLink` が2秒間、自動動作の予約と送信を止める。
 - **`ConversationAppCoordinator`**（App）: アプリ全体の状態を受け持つ。
   - scene の状態、画面遷移、設定・履歴の開閉、無操作時の待機（inactivity）、画面の wake lock、会話の開始意図。
   - メニューからの新しい会話は開始の確認を挟む。確認中にアプリが非アクティブになる、設定や履歴が開く、自動待機に入ると確認を閉じる。

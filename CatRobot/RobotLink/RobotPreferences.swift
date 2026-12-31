@@ -31,6 +31,12 @@ final class RobotPreferences {
         return (bounded / trackingYawCorrectionStep).rounded() * trackingYawCorrectionStep
     }
 
+    /// The accessory can stay connected as an iOS volume remote after an explicit disconnect.
+    var dockWakeSuppressed: Bool {
+        get { defaults.bool(forKey: "robot.dockWakeSuppressed") }
+        set { defaults.set(newValue, forKey: "robot.dockWakeSuppressed") }
+    }
+
     var selectedDevice: RobotDevice? {
         didSet {
             defaults.set(selectedDevice?.id.uuidString, forKey: "robot.device.id")

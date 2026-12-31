@@ -38,6 +38,10 @@ final class ConversationAppCoordinator {
     private var isConversationForeground: Bool {
         destination == .conversation && scenePhase == .active && isVoiceSettingsClosed
     }
+    @ObservationIgnored private var dockRequiresTap = false
+    @ObservationIgnored private var pausedBeforeSleep = false
+    @ObservationIgnored private var hasBeenActive = false
+    @ObservationIgnored private let wakeRequest: WakeRequest
     private var canRunConversation: Bool { isConversationForeground && !isSleeping }
 
     @ObservationIgnored private let viewModel: ConversationViewModel
@@ -85,9 +89,11 @@ final class ConversationAppCoordinator {
         onboardingSettings: OnboardingSettings? = nil,
         idleSettings: ConversationIdleSettings? = nil,
         idleClock: any RobotClock = ConversationIdleClock(),
+        wakeRequest: WakeRequest = .shared,
         beforeActionOperation: @escaping @MainActor @Sendable () async -> Void = {}
     ) {
         self.viewModel = viewModel
+        self.wakeRequest = wakeRequest
         self.onboardingSettings = onboardingSettings
         needsInitialConversationStart = onboardingSettings?.isCompleted == true
         destination = needsInitialConversationStart ? .conversation : .onboarding
@@ -126,6 +132,8 @@ final class ConversationAppCoordinator {
     }
 
     private func enterSleeping() {
+        // Scene teardown clears the presentation flag. Charging must still respect a tap pause.
+        pausedBeforeSleep = viewModel.viewState.isAwaitingTapToResume
         viewModel.clearCaptionForStandby()
         invalidateActionTasksForSceneInactivity()
         pauseConversationForScene()
@@ -139,6 +147,8 @@ final class ConversationAppCoordinator {
             await self.pauseTask?.value
             guard !Task.isCancelled, self.scenePhase == .active, self.isVoiceSettingsClosed,
                   self.isSleeping else { return }
+            self.dockRequiresTap = false
+            self.pausedBeforeSleep = false
             self.inactivity.wake()
             self.updateRobotScene()
             await self.viewModel.startConversation()
@@ -147,7 +157,8 @@ final class ConversationAppCoordinator {
 
     /// The mode while the scene is active: conversation unless a settings sheet owns the robot.
     private var activeControlMode: RobotControlMode {
-        isVoiceSettingsClosed ? (isSleeping ? .inactive : .conversation) : settingsModel?.effectiveControlMode ?? .settings
+        if dockRequiresTap { return .inactive }
+        return isVoiceSettingsClosed ? (isSleeping ? .inactive : .conversation) : settingsModel?.effectiveControlMode ?? .settings
     }
 
     private var sceneControlMode: RobotControlMode {
@@ -227,7 +238,74 @@ final class ConversationAppCoordinator {
         startTask = task
     }
 
+    /// A scene change and an intent can arrive in the same SwiftUI update. Consume only once.
+    func updateScene(_ phase: ConversationAppScenePhase) {
+        if phase == .active {
+            if hasBeenActive && scenePhase == .active {
+                handleWakeRequest(wakeRequest.take())
+            } else {
+                hasBeenActive = true
+                activate(from: wakeRequest.take())
+            }
+        } else if phase != scenePhase {
+            scenePhaseDidChange(phase)
+        }
+    }
+
+    private func acceptsWake(_ action: WakeRequest.Action) -> Bool {
+        destination == .conversation && !confirmsNewConversation
+            && (action == .manual || (action == .dock && !pausedBeforeSleep))
+    }
+
+    /// Hold the conversation even when a settings/history sheet is covering the sleeping face.
+    func activate(from action: WakeRequest.Action) {
+        let wake = acceptsWake(action)
+        if destination == .conversation && (action == .sleep || action == .wait) {
+            dockRequiresTap = true
+            inactivity.sleep()
+        } else if wake && (isVoiceSettingsClosed || dockRequiresTap) {
+            dockRequiresTap = false
+            link?.holdWakeMotion()
+            if !isVoiceSettingsClosed { inactivity.wake() }
+        }
+        scenePhaseDidChange(.active)
+        if wake && isVoiceSettingsClosed && isSleeping { wakeFromSleeping() }
+    }
+
+    func handleWakeRequest(_ action: WakeRequest.Action) {
+        guard scenePhase == .active, acceptsWake(action) else { return }
+        if !isVoiceSettingsClosed {
+            guard dockRequiresTap else { return }
+            dockRequiresTap = false
+            link?.holdWakeMotion()
+            inactivity.wake()
+            updateRobotScene()
+            updateWakePhraseRecorder()
+            return
+        }
+        if isSleeping {
+            link?.holdWakeMotion()
+            wakeFromSleeping()
+        } else if action == .manual {
+            // An immediate intent may arrive after normal startup. Leave a live reply alone.
+            switch viewModel.viewState.phase {
+            case .thinking, .speaking: return
+            case .listening, .preparing: link?.holdWakeMotion()
+            case .idle, .paused, .failed:
+                link?.holdWakeMotion()
+                inactivity.recordActivity()
+                resumeListeningIfNeeded()
+            }
+        }
+    }
+
     func scenePhaseDidChange(_ newPhase: ConversationAppScenePhase) {
+        if newPhase == .background {
+            if hasBeenActive { wakeRequest.cancel() }
+            hasBeenActive = false
+            dockRequiresTap = false
+            pausedBeforeSleep = false
+        }
         scenePhase = newPhase
         updateWakePhraseRecorder()
         if newPhase == .active, needsInitialConversationStart {
@@ -268,10 +346,10 @@ final class ConversationAppCoordinator {
     private func updateRobotScene() {
         switch scenePhase {
         case .active:
-            settingsModel?.setApplicationMode(isSleeping && isVoiceSettingsClosed ? .inactive : nil)
+            settingsModel?.setApplicationMode(dockRequiresTap || (isSleeping && isVoiceSettingsClosed) ? .inactive : nil)
             motion.setControlMode(sceneControlMode)
-            link?.setApplicationActive(true)
-            if destination == .conversation { link?.resume() }
+            link?.setApplicationActive(!dockRequiresTap)
+            if destination == .conversation && !dockRequiresTap { link?.resume() }
         case .inactive:
             settingsModel?.setApplicationMode(.inactive)
             motion.setControlMode(sceneControlMode)
@@ -367,7 +445,7 @@ final class ConversationAppCoordinator {
 
     /// 声で呼びかけを入力できるのは、設定のシートを出し切っていて、閉じる途中でなく、場面が前面のときだけ。
     private func updateWakePhraseRecorder() {
-        wakePhraseRecorder?.setAvailable(scenePhase == .active && showsVoiceSettings && !isClosingVoiceSettings
+        wakePhraseRecorder?.setAvailable(scenePhase == .active && !dockRequiresTap && showsVoiceSettings && !isClosingVoiceSettings
                                          && sheet != .history)
     }
 
@@ -382,7 +460,14 @@ final class ConversationAppCoordinator {
         ConversationActions(
             toggleListening: { [weak self] in
                 guard let self else { return }
-                if self.isSleeping { self.wakeFromSleeping(); return }
+                if self.isSleeping {
+                    if self.dockRequiresTap {
+                        self.wakeRequest.cancel()
+                        self.link?.holdWakeMotion()
+                    }
+                    self.wakeFromSleeping()
+                    return
+                }
                 self.launchAction { [weak self] in
                     guard let self else { return }
                     self.inactivity.recordActivity()

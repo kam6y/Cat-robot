@@ -4,6 +4,90 @@ import XCTest
 
 @MainActor
 final class RobotLinkTests: XCTestCase {
+    func testExplicitDisconnectSuppressesDockUntilReselected() async {
+        let h = RobotLinkHarness()
+        await h.beginGatt()
+        h.link.disconnectByUser()
+        XCTAssertTrue(RobotPreferences(defaults: h.defaults).dockWakeSuppressed)
+        h.link.select(h.device)
+        XCTAssertFalse(h.preferences.dockWakeSuppressed)
+    }
+
+    func testLateLimitsCannotClearDockSuppressionButRelaunchAndReconnectCan() async {
+        let old = RobotLinkHarness()
+        await old.beginGatt()
+        await old.finishPreparation { old.link.disconnectByUser() }
+        let next = RobotLinkHarness(savedDefaults: old.defaults)
+        XCTAssertTrue(next.preferences.dockWakeSuppressed)
+        next.link.resume()
+        next.transport.emit(.bluetooth(state: .poweredOn))
+        await next.drain()
+        XCTAssertEqual(next.transport.attempts.last?.device, old.device.id)
+        guard let attempt = next.transport.attempts.last?.attempt else { return }
+        next.transport.emit(.gattReady(attempt: attempt))
+        await next.drain()
+        XCTAssertTrue(next.preferences.dockWakeSuppressed)
+        await next.finishPreparation()
+        XCTAssertEqual(next.link.snapshot.state, .connected)
+        XCTAssertFalse(old.preferences.dockWakeSuppressed)
+    }
+
+    func testDockSuppressionClearsOnlyOnFreshActivePreparation() async {
+        for active in [true, false] {
+            let h = RobotLinkHarness()
+            await h.beginGatt()
+            h.preferences.dockWakeSuppressed = true
+            h.link.setApplicationActive(active)
+            await h.finishPreparation()
+            XCTAssertEqual(h.preferences.dockWakeSuppressed, !active)
+        }
+    }
+
+    func testMotionReservedDuringWakeIsNotPlayedWhenSpeechStartsLater() async {
+        let h = RobotLinkHarness()
+        await h.connectReady()
+        let motion = MotionCoordinator(link: h.link, clock: h.clock, preferences: h.preferences)
+        let turn = MotionTurnID()
+        motion.beginTurn(turn)
+        let nod = RobotMotionRequest(gesture: .nod, intensity: .small, repeats: 1)
+        XCTAssertEqual(motion.reserve(nod, for: turn), .reserved(cycles: 1))
+        h.link.holdWakeMotion()
+        XCTAssertTrue(h.link.snapshot.motionAvailable, "A wake hold is not a link loss")
+        XCTAssertEqual(motion.reserve(nod, for: turn), .unavailable)
+        for _ in 0..<5 {
+            await h.clock.advance(by: 0.41)
+            h.receiveStatus(robotStatus(pingSeq: pings(h).last ?? 0))
+            await h.drain()
+        }
+        motion.speechStarted(turn)
+        await h.drain()
+        XCTAssertFalse(h.transport.commands.contains { if case .gestureAt = $0 { true } else { false } })
+        XCTAssertEqual(motion.reserve(nod, for: turn), .reserved(cycles: 1))
+    }
+
+    func testWakeMotionHold() async throws {
+        let h = RobotLinkHarness()
+        await h.connectReady()
+        h.link.holdWakeMotion()
+        let move = RobotCommand.move(yawDeci: 120, pitchDeci: 20, speed: 10)
+        for priority in [RobotCommandPriority.tracking, .motion, .idleMotion, .toolMotion] {
+            await assertFailure(.notReady) { try await self.send(move, h: h, priority: priority) }
+        }
+        try await send(.stop, h: h, priority: .manualStop)
+        for _ in 0..<4 {
+            await h.clock.advance(by: 0.49)
+            h.receiveStatus(robotStatus(pingSeq: pings(h).last ?? 0))
+            await h.drain()
+        }
+        await assertFailure(.notReady) { try await self.send(move, h: h, priority: .tracking) }
+        await h.clock.advance(by: 0.05)
+        h.receiveStatus(robotStatus(pingSeq: pings(h).last ?? 0))
+        await h.drain()
+        XCTAssertFalse(h.transport.commands.contains(move))
+        try await send(move, h: h, priority: .tracking)
+        XCTAssertEqual(h.transport.commands.last, move)
+    }
+
     func testConstructionDoesNotStartBluetooth() {
         let h = RobotLinkHarness()
         XCTAssertEqual(h.transport.starts, 0)

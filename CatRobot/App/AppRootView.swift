@@ -4,6 +4,10 @@ import UIKit
 @MainActor
 struct AppRootView: View {
     @Environment(\.scenePhase) private var scenePhase
+    private struct SceneUpdate: Equatable {
+        let phase: ScenePhase
+        let revision: Int
+    }
     @Environment(\.openURL) private var openURL
     private let voiceSettings: SpeechVoiceSettings
     private let connectionSettings: HermesConnectionSettings?
@@ -117,8 +121,9 @@ struct AppRootView: View {
             updateThermalState()
         }
         .preferredColorScheme(.dark)
-        .onChange(of: scenePhase, initial: true) { _, newPhase in
-            coordinator.scenePhaseDidChange(Self.appScenePhase(newPhase))
+        .onChange(of: SceneUpdate(phase: scenePhase, revision: WakeRequest.shared.revision),
+                  initial: true) { _, update in
+            coordinator.updateScene(Self.appScenePhase(update.phase))
         }
     }
 

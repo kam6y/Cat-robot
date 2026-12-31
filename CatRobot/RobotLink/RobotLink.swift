@@ -114,6 +114,7 @@ final class RobotLink: RobotLinkControlling {
     func select(_ device: RobotDevice) {
         let unchanged = preferences.selectedDevice?.id == device.id
         preferences.selectedDevice = device
+        preferences.dockWakeSuppressed = false
         snapshot.device = device
         userDisconnected = false
         suspended = false
@@ -153,7 +154,14 @@ final class RobotLink: RobotLinkControlling {
         publish()
     }
 
+    func holdWakeMotion() {
+        snapshot.wakeMotionDeadline = clock.now + 2
+        publish()
+        removeCommands(where: { $0.priority.isMotionLane }, error: .notReady)
+    }
+
     func disconnectByUser() {
+        preferences.dockWakeSuppressed = true
         userDisconnected = true
         suspend()
     }
@@ -307,7 +315,8 @@ final class RobotLink: RobotLinkControlling {
         recovery = nil
         nextPingAt = nil
         snapshot = RobotLinkSnapshot(state: .connecting, device: device,
-                                     discoveredDevices: snapshot.discoveredDevices)
+                                     discoveredDevices: snapshot.discoveredDevices,
+                                     wakeMotionDeadline: snapshot.wakeMotionDeadline)
         snapshot.connectionID = newAttempt
         transport.stopScan()
         if direct { transport.connect(device.id, attempt: newAttempt) }
@@ -411,6 +420,9 @@ final class RobotLink: RobotLinkControlling {
             guard preparation == .limits || preparation == .ready else { return }
             snapshot.limits = try RobotProtocol.decodeLimits(data)
             if preparation == .limits {
+                if applicationActive, !userDisconnected, !suspended, !closing {
+                    preferences.dockWakeSuppressed = false
+                }
                 preparation = .ready
                 preparationDeadline = nil
                 snapshot.state = .connected
@@ -539,6 +551,7 @@ final class RobotLink: RobotLinkControlling {
             return priority == .volume && applicationActive && recovery == nil
                 && snapshot.isVolumeReady(at: clock.now)
         }
+        if priority.isMotionLane && clock.now < snapshot.wakeMotionDeadline { return false }
         if priority == .automaticSettlement {
             guard replacingAutomaticToken != nil,
                   snapshot.automaticWrite?.token == replacingAutomaticToken,

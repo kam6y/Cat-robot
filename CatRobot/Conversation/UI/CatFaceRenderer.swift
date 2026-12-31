@@ -149,7 +149,7 @@ private struct CatFaceRenderer {
 }
 
 /// 色は neutral-b / happy-b の画素の実測値（visual-comparison.md）。
-private enum Palette {
+enum Palette {
     static let background = Color.black
     static let highlight = rgb(0xFC, 0xFB, 0xF9)
     static let cream = rgb(0xF9, 0xE9, 0xCB)

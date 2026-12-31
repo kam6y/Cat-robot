@@ -87,10 +87,11 @@ assert(!info.key?("UIBackgroundModes"), "the robot link must remain foreground-o
 
 project = Xcodeproj::Project.open(PROJECT_PATH.to_s)
 targets = project.targets.to_h { |target| [target.name, target] }
-assert(targets.keys.sort == %w[CatRobot CatRobotTests], "expected exactly CatRobot and CatRobotTests targets")
+assert(targets.keys.sort == %w[CaRotWidgets CatRobot CatRobotTests], "expected exactly the CatRobot, CatRobotTests and CaRotWidgets targets")
 
 app = targets.fetch("CatRobot")
 tests = targets.fetch("CatRobotTests")
+widget = targets.fetch("CaRotWidgets")
 assert(app.product_type == "com.apple.product-type.application", "CatRobot is not an app target")
 assert(tests.product_type == "com.apple.product-type.bundle.unit-test", "CatRobotTests is not a unit-test target")
 assert(tests.dependencies.any? { |dependency| dependency.target == app }, "CatRobotTests does not depend on CatRobot")
@@ -111,7 +112,7 @@ common_settings = {
   "TARGETED_DEVICE_FAMILY" => "1"
 }
 
-[app, tests].each do |target|
+[app, tests, widget].each do |target|
   target.build_configurations.each do |configuration|
     common_settings.each do |key, expected|
       actual = configuration.build_settings[key]
@@ -132,6 +133,49 @@ tests.build_configurations.each do |configuration|
   settings = configuration.build_settings
   assert(settings["PRODUCT_BUNDLE_IDENTIFIER"] == "com.kamby.CatRobotTests", "wrong test bundle identifier")
   assert(settings["TEST_HOST"] == "$(BUILT_PRODUCTS_DIR)/CatRobot.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/CatRobot", "wrong test host")
+end
+
+# 寝顔と起動コントロール。音声モデル・Hermes・Bluetooth・追加の権限を含めない。
+control = app.source_build_phase.files_references.find { |ref| ref.path == "App/OpenCaRotIntent.swift" }
+assert(control && widget.source_build_phase.files_references.include?(control), "OpenCaRotIntent must belong to app and widget")
+assert(widget.product_type == "com.apple.product-type.app-extension", "CaRotWidgets is not an app extension")
+assert(app.dependencies.any? { |dependency| dependency.target == widget }, "CatRobot does not build CaRotWidgets")
+embed = app.copy_files_build_phases.find { |phase| phase.files_references.include?(widget.product_reference) }
+assert(embed && embed.symbol_dst_subfolder_spec == :plug_ins, "CaRotWidgets must be embedded in the app's PlugIns")
+assert(widget.source_build_phase.files_references.map { |reference| reference.real_path.relative_path_from(ROOT).to_s }.sort == %w[
+  CaRotWidgets/CaRotWidgets.swift
+  CatRobot/App/OpenCaRotIntent.swift
+  CatRobot/Conversation/Face/FaceExpression.swift
+  CatRobot/Conversation/Face/MouthPose.swift
+  CatRobot/Conversation/UI/CatFaceAppearance.swift
+  CatRobot/Conversation/UI/CatFaceRenderer.swift
+  CatRobot/Conversation/UI/CatFaceShapes.swift
+  CatRobot/Conversation/UI/CatFaceView.swift
+  CatRobot/Conversation/UI/SleepingCatFace.swift
+], "CaRotWidgets must compile only the widget, shared control intent and face drawing")
+symbols = widget.resources_build_phase.files_references
+assert(symbols.size == 1 && symbols.first.real_path == ROOT.join("CaRotWidgets/ControlSymbols.xcassets"),
+       "CaRotWidgets must bundle only the control symbol catalog")
+assert(app.resources_build_phase.files_references.include?(symbols.first), "control symbol must also resolve in the app")
+assert(widget.shell_script_build_phases.empty?, "CaRotWidgets must not run scripts")
+assert(widget.package_product_dependencies.empty?, "CaRotWidgets must not link a package")
+app_settings = app.build_configurations.to_h { |configuration| [configuration.name, configuration.build_settings] }
+widget.build_configurations.each do |configuration|
+  settings = configuration.build_settings
+  assert(settings["PRODUCT_BUNDLE_IDENTIFIER"] == "com.kamby.CatRobot.Widgets", "wrong widget bundle identifier")
+  assert(settings["GENERATE_INFOPLIST_FILE"] == "NO", "the widget must use the explicit Info.plist")
+  assert(settings["INFOPLIST_FILE"] == "CaRotWidgets/Info.plist", "wrong widget Info.plist path")
+  assert(settings["APPLICATION_EXTENSION_API_ONLY"] == "YES", "the widget must use only extension-safe API")
+  assert(settings["SKIP_INSTALL"] == "YES", "the widget must not be archived as its own product")
+  assert(!settings.key?("CODE_SIGN_ENTITLEMENTS"), "the widget needs no entitlements")
+  %w[MARKETING_VERSION CURRENT_PROJECT_VERSION].each do |key|
+    assert(settings[key] && settings[key] == app_settings.fetch(configuration.name)[key], "widget #{key} must match the app")
+  end
+end
+widget_info = Xcodeproj::Plist.read_from_path(ROOT.join("CaRotWidgets/Info.plist").to_s)
+assert(widget_info["NSExtension"] == { "NSExtensionPointIdentifier" => "com.apple.widgetkit-extension" }, "wrong widget extension point")
+%w[CFBundleShortVersionString CFBundleVersion].each do |key|
+  assert(widget_info[key] == info[key], "widget #{key} must follow the app")
 end
 
 package_objects = project.objects.select { |object| object.isa == "XCRemoteSwiftPackageReference" }

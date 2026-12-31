@@ -7,6 +7,7 @@ enum ProductName {
 
 @main
 struct CatRobotApp: App {
+    @UIApplicationDelegateAdaptor(CaRotAppDelegate.self) private var appDelegate
     let composition: ConversationComposition?
     private let onboardingSettings: OnboardingSettings
 #if DEBUG

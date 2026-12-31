@@ -56,7 +56,13 @@ final class ConversationInactivity {
         evaluate()
     }
 
-    /// Called only for an explicit face tap; lifecycle and settings never clear sleeping.
+    /// Stay asleep until a pending dock request is verified or the user explicitly wakes the cat.
+    func sleep() {
+        timer?.cancel()
+        setState(.sleeping)
+    }
+
+    /// Only the face tap or a wake request may clear sleeping.
     func wake() {
         activityGeneration &+= 1
         lastActivity = clock.now

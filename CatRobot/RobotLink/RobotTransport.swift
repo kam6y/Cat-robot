@@ -76,6 +76,8 @@ struct RobotLinkSnapshot: Equatable, Sendable {
     var limits: RobotLimits?
     var statusReceivedAt: TimeInterval?
     var motionAvailable = false
+    // A wake grace period affects automatic motion only. STOP, calibration and volume stay available.
+    var wakeMotionDeadline: TimeInterval = 0
     var failure: RobotLinkFailure?
     var connectionID: UUID?
     var automaticWrite: RobotAutomaticWrite?
@@ -104,7 +106,7 @@ extension RobotLinkSnapshot {
     /// Connected, motion admitted by the link, bound to a connection, with a fresh STATUS.
     /// Motion's resynchronization gate is a separate coordinator-local condition.
     func isMotionReady(at now: TimeInterval) -> Bool {
-        state == .connected && motionAvailable && connectionID != nil && hasFreshStatus(at: now)
+        state == .connected && motionAvailable && now >= wakeMotionDeadline && connectionID != nil && hasFreshStatus(at: now)
     }
 
     /// The robot reports that its paired volume key can be pressed. Independent of neck motion.
@@ -128,6 +130,7 @@ protocol RobotLinkControlling: AnyObject {
     func resume()
     func suspend()
     func setApplicationActive(_ active: Bool)
+    func holdWakeMotion()
     func disconnectByUser()
     func send(_ command: RobotCommand, priority: RobotCommandPriority,
               token: UUID, expiresAt: TimeInterval) async throws

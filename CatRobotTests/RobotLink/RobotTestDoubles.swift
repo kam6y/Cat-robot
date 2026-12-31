@@ -139,11 +139,12 @@ final class RobotLinkHarness {
     private let suite = "RobotLinkTests.\(UUID().uuidString)"
     var attempt: UUID { transport.attempts.last!.attempt }
 
-    init() {
-        defaults = UserDefaults(suiteName: suite)!
+    init(savedDefaults: UserDefaults? = nil) {
+        defaults = savedDefaults ?? UserDefaults(suiteName: suite)!
         preferences = RobotPreferences(defaults: defaults)
         link = RobotLink(transport: transport, clock: clock, preferences: preferences)
-        transport.knownDevices[device.id] = device
+        let known = preferences.selectedDevice ?? device
+        transport.knownDevices[known.id] = known
     }
 
     func beginGatt() async {
@@ -156,7 +157,8 @@ final class RobotLinkHarness {
         await drain()
     }
 
-    func finishPreparation(status: RobotStatus = robotStatus(), capabilities: UInt8 = 2) async {
+    func finishPreparation(status: RobotStatus = robotStatus(), capabilities: UInt8 = 2,
+                           beforeLimits: () -> Void = {}) async {
         transport.emit(.value(attempt: attempt, characteristic: .info,
                               data: Data([1, 0, 2, 0, 1, capabilities, 0, 0])))
         await drain()
@@ -167,6 +169,7 @@ final class RobotLinkHarness {
         transport.emit(.value(attempt: attempt, characteristic: .calibration,
                               data: Data([0, 0, 0, 0, 2, 1])))
         await drain()
+        beforeLimits()
         transport.emit(.value(attempt: attempt, characteristic: .limits,
                               data: Data([0xB0, 4, 0xE8, 3, 0x58, 2, 0x2C, 1])))
         await drain()

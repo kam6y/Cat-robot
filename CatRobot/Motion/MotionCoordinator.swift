@@ -448,6 +448,13 @@ final class MotionCoordinator: RobotMotionControlling {
 
     private func receive(_ next: RobotLinkSnapshot) {
         let connectionChanged = snapshot.connectionID != next.connectionID
+        if next.wakeMotionDeadline > snapshot.wakeMotionDeadline {
+            // Do not replay an earlier gesture when speech or a pending limits read finally starts.
+            turn?.pending.removeAll()
+            turn?.waitingSince = nil
+            cancelAuto()
+            trackingState = .disabled
+        }
         let newStatus = snapshot.status != next.status || snapshot.statusReceivedAt != next.statusReceivedAt
         snapshot = next
         updateTimer()

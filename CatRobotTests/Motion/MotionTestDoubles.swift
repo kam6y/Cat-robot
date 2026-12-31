@@ -52,9 +52,12 @@ final class RecordingRobotLink: RobotLinkControlling {
     }
     func start() { startCount += 1 }
     func select(_ device: RobotDevice) { snapshot.device = device }
-    func resume() {}
+    private(set) var resumeCount = 0
+    func resume() { resumeCount += 1 }
     func suspend() { suspendCount += 1; disconnect() }
     func setApplicationActive(_ active: Bool) {}
+    private(set) var wakeHolds = 0
+    func holdWakeMotion() { wakeHolds += 1 }
     func disconnectByUser() { disconnect() }
 
     func emitStatus(_ status: RobotStatus) {

@@ -1,10 +1,14 @@
 import Foundation
 
-enum MouthPose: Equatable, Sendable {
-    case closed
-    case small
-    case medium
-    case wide
+extension FaceExpression {
+    static func automatic(for phase: ConversationPhase) -> Self {
+        switch phase {
+        case .idle, .listening, .paused: .neutral
+        case .preparing, .thinking: .thinking
+        case .speaking: .speaking
+        case .failed: .sorry
+        }
+    }
 }
 
 struct SpeechMouthPoseSequence {

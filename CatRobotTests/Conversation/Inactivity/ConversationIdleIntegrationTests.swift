@@ -13,6 +13,237 @@ final class ConversationIdleIntegrationTests: XCTestCase {
             idleClock: clock)
     }
 
+    func testChargingAfterTapPauseAndIdleSleepStillRequiresManualWake() async {
+        for tap in [true, false] {
+            let h = ConversationHarness(), clock = ManualRobotClock()
+            let app = app(h, clock: clock)
+            app.beginConversation()
+            await app.waitForOperations()
+            let actions = app.makeActions(openSettings: {})
+            actions.toggleListening()
+            await app.waitForOperations()
+            XCTAssertTrue(h.sut.viewState.isAwaitingTapToResume)
+            await clock.advance(by: 600)
+            await app.waitForOperations()
+            XCTAssertEqual(app.inactivity.state, .sleeping)
+            app.handleWakeRequest(.dock)
+            await app.waitForOperations()
+            XCTAssertEqual(h.sut.viewState.phase, .paused)
+            let starts = await h.recognizer.startCount
+            XCTAssertEqual(starts, 1)
+            if tap { actions.toggleListening() } else { app.handleWakeRequest(.manual) }
+            await app.waitForOperations()
+            XCTAssertEqual(h.sut.viewState.phase, .listening)
+            await h.sut.shutdown()
+        }
+    }
+
+    func testBackgroundEndsForegroundTapPauseAndAllowsNextDock() async {
+        let h = ConversationHarness(), clock = ManualRobotClock()
+        let app = app(h, clock: clock)
+        app.beginConversation()
+        await app.waitForOperations()
+        app.makeActions(openSettings: {}).toggleListening()
+        await app.waitForOperations()
+        await clock.advance(by: 600)
+        await app.waitForOperations()
+        app.scenePhaseDidChange(.background)
+        await app.waitForOperations()
+        app.activate(from: .dock)
+        await app.waitForOperations()
+        XCTAssertEqual(h.sut.viewState.phase, .listening)
+        await h.sut.shutdown()
+    }
+
+    func testSettingsAndHistoryCannotBypassPendingDockWake() async {
+        for accepted in [false, true] {
+            let h = ConversationHarness(), clock = ManualRobotClock()
+            let link = RecordingRobotLink(clock: clock)
+            let app = ConversationAppCoordinator(viewModel: h.sut,
+                wakeLock: TestIdleTimerStorage(initialValue: false).makeWakeLock(), link: link, idleClock: clock)
+            app.beginConversation()
+            await app.waitForOperations()
+            if accepted { app.openHistory() } else { app.openVoiceSettings() }
+            await app.waitForOperations()
+            app.scenePhaseDidChange(.background)
+            await app.waitForOperations()
+            let resumes = link.resumeCount
+            app.activate(from: .wait)
+            await app.waitForOperations()
+            XCTAssertTrue(app.showsVoiceSettings)
+            XCTAssertEqual(link.resumeCount, resumes)
+            if accepted { app.handleWakeRequest(.dock) }
+            XCTAssertTrue(app.showsVoiceSettings)
+            XCTAssertEqual(h.sut.viewState.phase, .paused)
+            app.closeVoiceSettings()
+            await app.waitForOperations()
+            if !accepted {
+                app.handleWakeRequest(.sleep)
+                XCTAssertEqual(h.sut.viewState.phase, .paused)
+                XCTAssertEqual(link.resumeCount, resumes)
+                app.makeActions(openSettings: {}).toggleListening()
+                await app.waitForOperations()
+            }
+            XCTAssertEqual(h.sut.viewState.phase, .listening)
+            await h.sut.shutdown()
+        }
+    }
+
+    func testTapOverridesPendingDockActivation() async {
+        let h = ConversationHarness(), clock = ManualRobotClock()
+        let app = app(h, clock: clock)
+        app.beginConversation()
+        await app.waitForOperations()
+        app.scenePhaseDidChange(.background)
+        await app.waitForOperations()
+        app.activate(from: .wait)
+        await app.waitForOperations()
+        XCTAssertEqual(app.inactivity.state, .sleeping)
+        XCTAssertEqual(h.sut.viewState.phase, .paused)
+        app.makeActions(openSettings: {}).toggleListening()
+        await app.waitForOperations()
+        app.handleWakeRequest(.sleep)
+        XCTAssertEqual(h.sut.viewState.phase, .listening)
+        await h.sut.shutdown()
+    }
+
+    func testSceneRevisionAndActivationConsumeOnceAndBackgroundInvalidatesWait() async {
+        let h = ConversationHarness(), clock = ManualRobotClock(), wake = WakeRequest()
+        let link = RecordingRobotLink(clock: clock)
+        let app = ConversationAppCoordinator(viewModel: h.sut,
+            wakeLock: TestIdleTimerStorage(initialValue: false).makeWakeLock(), link: link, wakeRequest: wake)
+        app.beginConversation()
+        await app.waitForOperations()
+        app.updateScene(.background)
+        await app.waitForOperations()
+        let id = UUID()
+        let probe = DockConnection(clock: clock, target: { id }, read: { .connected([id]) })
+        await wake.dock(probe) {
+            app.updateScene(.active)
+            XCTAssertEqual(app.inactivity.state, .sleeping)
+            app.updateScene(.inactive)
+            app.updateScene(.background)
+        }
+        XCTAssertEqual(wake.take(), .ordinary)
+        wake.manual()
+        app.updateScene(.background)
+        app.updateScene(.active)
+        app.updateScene(.active)
+        await app.waitForOperations()
+        XCTAssertEqual(link.wakeHolds, 1)
+        XCTAssertEqual(h.sut.viewState.phase, .listening)
+        let starts = await h.recognizer.startCount
+        XCTAssertEqual(starts, 2)
+        await h.sut.shutdown()
+    }
+
+    func testOrdinaryReturnAfterCancelledDockRestoresLinkButStaysAsleep() async {
+        let h = ConversationHarness(), link = RecordingRobotLink(clock: ManualRobotClock())
+        let app = ConversationAppCoordinator(viewModel: h.sut,
+            wakeLock: TestIdleTimerStorage(initialValue: false).makeWakeLock(), link: link)
+        app.beginConversation()
+        await app.waitForOperations()
+        app.scenePhaseDidChange(.background)
+        await app.waitForOperations()
+        app.activate(from: .wait)
+        await app.waitForOperations()
+        let resumes = link.resumeCount
+        app.scenePhaseDidChange(.background)
+        app.activate(from: .ordinary)
+        await app.waitForOperations()
+        XCTAssertEqual(link.resumeCount, resumes + 1)
+        XCTAssertEqual(app.inactivity.state, .sleeping)
+        XCTAssertEqual(h.sut.viewState.phase, .paused)
+        await h.sut.shutdown()
+    }
+
+    func testDuplicateManualWakeDoesNotInterruptReplyMotion() async {
+        let h = ConversationHarness(speakerAutomaticallyFinishes: false)
+        let link = RecordingRobotLink(clock: ManualRobotClock())
+        let app = ConversationAppCoordinator(viewModel: h.sut,
+            wakeLock: TestIdleTimerStorage(initialValue: false).makeWakeLock(), link: link)
+        app.beginConversation()
+        await app.waitForOperations()
+        let turn = Task { await h.emitCompletedUtterance("猫ちゃん、話して", at: 0) }
+        await h.speaker.waitUntilTextCount(1)
+        await h.speaker.yield(.started)
+        let speaking = await h.waitUntil { h.sut.viewState.phase == .speaking }
+        XCTAssertTrue(speaking)
+        app.handleWakeRequest(.manual)
+        XCTAssertEqual(link.wakeHolds, 0)
+        await h.speaker.yield(.finished)
+        await h.speaker.finish()
+        await turn.value
+        await h.sut.shutdown()
+    }
+
+    func testManualArrivalDuringStartHoldsMotionWithoutRestarting() async {
+        let gate = ConversationTestGate()
+        let h = ConversationHarness(permissionGate: gate)
+        let link = RecordingRobotLink(clock: ManualRobotClock())
+        let app = ConversationAppCoordinator(viewModel: h.sut, wakeLock: TestIdleTimerStorage(initialValue: false).makeWakeLock(),
+                                             link: link)
+        app.beginConversation()
+        await gate.waitUntilEntered()
+        app.handleWakeRequest(.manual)
+        XCTAssertEqual(link.wakeHolds, 1)
+        await gate.open()
+        await app.waitForOperations()
+        let starts = await h.recognizer.startCount
+        XCTAssertEqual(starts, 1)
+        await h.sut.shutdown()
+    }
+
+    func testWakeIsIdempotent() async {
+        let h = ConversationHarness(), clock = ManualRobotClock()
+        let app = app(h, clock: clock)
+        app.beginConversation()
+        await app.waitForOperations()
+        await clock.advance(by: 600)
+        await app.waitForOperations()
+        app.handleWakeRequest(.manual)
+        app.handleWakeRequest(.manual)
+        await app.waitForOperations()
+        XCTAssertEqual(app.inactivity.state, .awake)
+        XCTAssertEqual(h.sut.viewState.phase, .listening)
+        app.makeActions(openSettings: {}).toggleListening()
+        await app.waitForOperations()
+        app.handleWakeRequest(.dock)
+        await app.waitForOperations()
+        XCTAssertEqual(h.sut.viewState.phase, .paused)
+        let starts = await h.recognizer.startCount
+        XCTAssertEqual(starts, 2)
+        app.handleWakeRequest(.manual)
+        await app.waitForOperations()
+        XCTAssertEqual(h.sut.viewState.phase, .listening)
+        app.openVoiceSettings()
+        await app.waitForOperations()
+        app.handleWakeRequest(.manual)
+        await app.waitForOperations()
+        XCTAssertEqual(h.sut.viewState.phase, .paused)
+        XCTAssertTrue(app.showsVoiceSettings)
+        await h.sut.shutdown()
+    }
+
+    func testUnverifiedDockActivationNeverStartsMicrophone() async {
+        let h = ConversationHarness(), clock = ManualRobotClock()
+        let app = app(h, clock: clock)
+        app.beginConversation()
+        await app.waitForOperations()
+        app.scenePhaseDidChange(.background)
+        await app.waitForOperations()
+        app.activate(from: .wait)
+        app.activate(from: .sleep)
+        await app.waitForOperations()
+        let starts = await h.recognizer.startCount
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(app.inactivity.state, .sleeping)
+        app.handleWakeRequest(.manual)
+        await app.waitForOperations()
+        XCTAssertEqual(h.sut.viewState.phase, .listening)
+        await h.sut.shutdown()
+    }
+
     func testSleepingStopsCaptureAndOnlyFaceTapRestartsIt() async {
         let h = ConversationHarness(), clock = ManualRobotClock()
         let app = app(h, clock: clock)

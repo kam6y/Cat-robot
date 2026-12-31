@@ -15,6 +15,8 @@ ROOT = Pathname.new(__dir__).join("..").expand_path
 PROJECT_PATH = ROOT.join("CatRobot.xcodeproj")
 APP_NAME = "CatRobot"
 TEST_TARGET_NAME = "CatRobotTests"
+WIDGET_TARGET_NAME = "CaRotWidgets"
+BUILD_NUMBER = "4"
 DEPLOYMENT_TARGET = "27.0"
 DEVELOPMENT_TEAM = "VUB4VP6453"
 
@@ -72,12 +74,40 @@ preview_assets_reference = preview_group.new_file("Preview Assets.xcassets")
 
 app_target = project.new_target(:application, APP_NAME, :ios, DEPLOYMENT_TARGET, nil, :swift)
 test_target = project.new_target(:unit_test_bundle, TEST_TARGET_NAME, :ios, DEPLOYMENT_TARGET, nil, :swift)
+widget_target = project.new_target(:app_extension, WIDGET_TARGET_NAME, :ios, DEPLOYMENT_TARGET, nil, :swift)
 
 app_target.add_file_references(swift_references(app_group, ROOT.join("CatRobot")))
 test_target.add_file_references(swift_references(test_group, ROOT.join("CatRobotTests")))
 app_target.add_resources([assets_reference, preview_assets_reference])
 test_target.add_dependency(app_target)
 test_target.add_system_framework("XCTest")
+
+# 寝顔と手動起動のコントロール。描画と起動要求の型をアプリと共有する。
+# コントロールの横顔は本体と拡張のどちらからも名前で解決できるようにする。
+# （CatFaceView は CatFaceRenderer の #Preview が参照する。）
+widget_group = project.main_group.new_group("CaRotWidgets", "CaRotWidgets")
+widget_group.new_file("Info.plist")
+control_symbols = widget_group.new_file("ControlSymbols.xcassets")
+[app_target, widget_target].each { |target| target.add_resources([control_symbols]) }
+widget_target.add_file_references([widget_group.new_file("CaRotWidgets.swift")])
+shared_widget_sources = %w[
+  App/OpenCaRotIntent.swift
+  Conversation/Face/FaceExpression.swift
+  Conversation/Face/MouthPose.swift
+  Conversation/UI/CatFaceAppearance.swift
+  Conversation/UI/CatFaceRenderer.swift
+  Conversation/UI/CatFaceShapes.swift
+  Conversation/UI/CatFaceView.swift
+  Conversation/UI/SleepingCatFace.swift
+].map do |path|
+  app_target.source_build_phase.files_references.find { |reference| reference.path == path } or
+    abort("missing shared widget source: #{path}")
+end
+widget_target.add_file_references(shared_widget_sources)
+app_target.add_dependency(widget_target)
+embed_widgets = app_target.new_copy_files_build_phase("Embed Widgets")
+embed_widgets.symbol_dst_subfolder_spec = :plug_ins
+embed_widgets.add_file_reference(widget_target.product_reference, true).settings = { "ATTRIBUTES" => ["RemoveHeadersOnCopy"] }
 
 ort_package = project.new(Xcodeproj::Project::Object::XCRemoteSwiftPackageReference)
 ort_package.repositoryURL = "https://github.com/microsoft/onnxruntime-swift-package-manager"
@@ -181,12 +211,13 @@ cleanup.input_paths = ["$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)/onnxruntim
 
 apply_common_settings(app_target)
 apply_common_settings(test_target)
+apply_common_settings(widget_target)
 
 app_target.build_configurations.each do |configuration|
   configuration.build_settings.merge!(
     "ASSETCATALOG_COMPILER_APPICON_NAME" => "AppIcon",
     "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME" => "AccentColor",
-    "CURRENT_PROJECT_VERSION" => "1",
+    "CURRENT_PROJECT_VERSION" => BUILD_NUMBER,
     "CATROBOT_SOURCE_REVISION" => "unversioned",
     "DEVELOPMENT_ASSET_PATHS" => '"CatRobot/Preview Content"',
     "ENABLE_PREVIEWS" => "YES",
@@ -205,6 +236,20 @@ app_target.build_configurations.each do |configuration|
   if configuration.name == "Release"
     configuration.build_settings["EXCLUDED_SOURCE_FILE_NAMES"] = ["$(inherited)", '"Preview Assets.xcassets"']
   end
+end
+
+widget_target.build_configurations.each do |configuration|
+  configuration.build_settings.merge!(
+    "APPLICATION_EXTENSION_API_ONLY" => "YES",
+    "CURRENT_PROJECT_VERSION" => BUILD_NUMBER,
+    "GENERATE_INFOPLIST_FILE" => "NO",
+    "INFOPLIST_FILE" => "CaRotWidgets/Info.plist",
+    "LD_RUNPATH_SEARCH_PATHS" => "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks",
+    "MARKETING_VERSION" => "1.0",
+    "PRODUCT_BUNDLE_IDENTIFIER" => "com.kamby.CatRobot.Widgets",
+    "PRODUCT_NAME" => "$(TARGET_NAME)",
+    "SKIP_INSTALL" => "YES"
+  )
 end
 
 test_target.build_configurations.each do |configuration|

@@ -284,6 +284,7 @@ private final class DelayedCalibrationSendLink: RobotLinkControlling {
     func resume() { base.resume() }
     func suspend() { base.suspend() }
     func setApplicationActive(_ active: Bool) { base.setApplicationActive(active) }
+    func holdWakeMotion() { base.holdWakeMotion() }
     func disconnectByUser() { base.disconnectByUser() }
     func invalidate(_ token: UUID) { base.invalidate(token) }
     func read(_ characteristic: RobotCharacteristic) async throws -> Data { try await base.read(characteristic) }

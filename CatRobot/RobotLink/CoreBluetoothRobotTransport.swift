@@ -1,7 +1,7 @@
 import CoreBluetooth
 import Foundation
 
-/// All CoreBluetooth objects stay on the main queue and inside this adapter.
+/// Robot control uses CoreBluetooth on the main queue. DockConnection only queries existing connections.
 @MainActor
 final class CoreBluetoothRobotTransport: NSObject, RobotTransport,
     @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {

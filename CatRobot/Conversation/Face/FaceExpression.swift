@@ -10,13 +10,4 @@ enum FaceExpression: String, CaseIterable, Sendable {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return expressible.first { $0.rawValue == name } ?? .neutral
     }
-
-    static func automatic(for phase: ConversationPhase) -> Self {
-        switch phase {
-        case .idle, .listening, .paused: .neutral
-        case .preparing, .thinking: .thinking
-        case .speaking: .speaking
-        case .failed: .sorry
-        }
-    }
 }
