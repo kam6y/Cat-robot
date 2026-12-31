@@ -31,7 +31,7 @@ final class ConversationViewStateTests: XCTestCase {
         state.showsTypedInput = true
         XCTAssertFalse(state.allowsIdleFaceLife)
         state.showsTypedInput = false
-        state.memoryState = .forgetting
+        state.memoryState = .restoreFailed
         XCTAssertFalse(state.allowsIdleFaceLife)
         state.memoryState = .ready
         state.errorMessage = "待機中のエラー"
@@ -59,14 +59,11 @@ final class ConversationViewStateTests: XCTestCase {
         state.inactivity = .sleeping
         XCTAssertEqual(state.statusChips.map(\.title), ["待機中・タップで起こす"])
         state.inactivity = .awake
-        for memory in [ConversationMemoryState.forgetting, .forgetFailed(.unavailable), .restoreFailed(.unavailable)] {
-            state.memoryState = memory
-            XCTAssertEqual(state.statusChips, [])
-        }
-        state.memoryState = .unsaved
+        state.memoryState = .restoreFailed
+        XCTAssertEqual(state.statusChips, [])
+        state.memoryState = .ready
         state.isRobotReconnecting = true
         XCTAssertEqual(state.statusChips.map(\.title), ["聞き取り中", "ハードを再接続中"])
-        state.memoryState = .ready
         state.isRobotReconnecting = false
         for phase in [ConversationPhase.thinking, .speaking, .paused, .failed(.modelBusy), .listening] {
             state.phase = phase
@@ -81,12 +78,8 @@ final class ConversationViewStateTests: XCTestCase {
         state.isAwaitingTapToResume = true
         XCTAssertEqual(state.statusChips, [.paused])
         XCTAssertEqual(state.statusChips.map(\.title), ["一時停止中・猫をタップで再開"])
-        state.memoryState = .unsaved
-        XCTAssertTrue(state.showsTapToResume, "保存再試行の通知は猫の再開を妨げない")
-        for memory in [ConversationMemoryState.forgetting, .forgetFailed(.unavailable), .restoreFailed(.unavailable)] {
-            state.memoryState = memory
-            XCTAssertEqual(state.statusChips, [], "\(memory)")
-        }
+        state.memoryState = .restoreFailed
+        XCTAssertEqual(state.statusChips, [])
         state.memoryState = .ready
         state.phase = .thinking
         XCTAssertFalse(state.showsTapToResume, "タップ停止後の文字への返答中は一時停止を表示しない")

@@ -27,8 +27,8 @@ final class FaceExpressionTests: XCTestCase {
         }
     }
 
-    /// sleeping は無活動の待機状態が表示する表情で、express ツールが予約できる集合には入らない。
-    func testSleepingIsNotExpressibleByTheTool() {
+    /// sleeping は無活動の待機状態が表示する表情で、Hermes の express 指示で予約できる集合には入らない。
+    func testSleepingCannotBeSelectedByHermes() {
         XCTAssertEqual(FaceExpression.expressible, FaceExpression.allCases.filter { $0 != .sleeping })
         XCTAssertFalse(FaceExpression.expressible.contains(.sleeping))
         XCTAssertEqual(FaceExpression.expressible.count, 8)

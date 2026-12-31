@@ -119,7 +119,6 @@ final class ConversationRecoveryTests: XCTestCase {
 
         let permissionRequests = await harness.microphone.requestCount
         let availabilityChecks = await harness.modelAvailability.checkCount
-        let replyPrewarms = await harness.reply.prewarmCount
         let replyPrompts = await harness.reply.prompts
         let speakerPrepares = await harness.speaker.prepareCount
         let spokenTexts = await harness.speaker.texts
@@ -130,7 +129,6 @@ final class ConversationRecoveryTests: XCTestCase {
 
         XCTAssertEqual(permissionRequests, 1)
         XCTAssertEqual(availabilityChecks, 1)
-        XCTAssertEqual(replyPrewarms, 1)
         XCTAssertEqual(replyPrompts, ["こんにちは"])
         XCTAssertEqual(speakerPrepares, 1)
         XCTAssertEqual(spokenTexts, ["こんにちは、会えてうれしいよ"])

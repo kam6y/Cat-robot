@@ -512,12 +512,7 @@ final class ConversationAppCoordinator {
     }
 
     private func retryMemory() {
-        launchAction(allowWhileSleeping: true) { app in
-            // 削除失敗からの復旧だけ聞き取りを再開。保存の再試行ではタップによる一時停止を保つ。
-            let previous = app.viewModel.viewState.memoryState
-            await app.viewModel.retryMemoryOperation()
-            if case .forgetFailed = previous { app.resumeListeningIfNeeded() }
-        }
+        launchAction(allowWhileSleeping: true) { await $0.viewModel.retryMemoryOperation() }
     }
 
     private func requestIdleMotion(_ cue: CatIdleNeckCue) {

@@ -89,7 +89,7 @@ final class ConversationAutoResumeTests: XCTestCase {
         await harness.sut.shutdown()
     }
 
-    // --- 境界: 設定を開く途中の前面復帰、削除中のシート閉鎖（codex レビューで指摘） ---
+    // --- 境界: 設定を開く途中の前面復帰 ---
 
     func testForegroundWhileSettingsOpeningIsCancelledResumesOnceTheStopCompletes() async {
         let stopGate = ConversationTestGate()
@@ -133,32 +133,38 @@ final class ConversationAutoResumeTests: XCTestCase {
         await harness.sut.shutdown()
     }
 
-    func testSaveRetryKeepsTheCatTapPause() async {
-        let memory = FakeConversationMemoryManager(state: .unsaved)
+    func testRestoreRetryKeepsTheCatTapPause() async {
+        let memory = FakeConversationMemoryManager()
         let harness = ConversationHarness(memory: memory)
         let coordinator = makeCoordinator(harness)
         coordinator.beginConversation(); await coordinator.waitForOperations()
         let actions = coordinator.makeActions(openSettings: {})
         actions.toggleListening(); await coordinator.waitForOperations()
         XCTAssertEqual(harness.sut.viewState.phase, .paused)
+        await memory.publish(.restoreFailed)
+        let blocked = await harness.waitUntil { harness.sut.viewState.memoryPresentation.blocksConversation }
+        XCTAssertTrue(blocked)
         actions.retryMemory(); await coordinator.waitForOperations()
         XCTAssertEqual(harness.sut.viewState.memoryState, .ready)
-        XCTAssertEqual(harness.sut.viewState.phase, .paused, "保存の再試行は猫タップの一時停止を解かない")
+        XCTAssertEqual(harness.sut.viewState.phase, .paused, "会話復旧の再試行は猫タップの一時停止を解かない")
         let starts = await harness.recognizer.startCount
         XCTAssertEqual(starts, 1)
         await harness.sut.shutdown()
     }
 
-    func testSaveRetryWhileListeningLeavesTheCaptureAlone() async {
-        let memory = FakeConversationMemoryManager(state: .unsaved)
+    func testRestoreRetryWhileListeningLeavesTheCaptureAlone() async {
+        let memory = FakeConversationMemoryManager()
         let harness = ConversationHarness(memory: memory)
         let coordinator = makeCoordinator(harness)
         coordinator.beginConversation(); await coordinator.waitForOperations()
+        await memory.publish(.restoreFailed)
+        let blocked = await harness.waitUntil { harness.sut.viewState.memoryPresentation.blocksConversation }
+        XCTAssertTrue(blocked)
         coordinator.makeActions(openSettings: {}).retryMemory(); await coordinator.waitForOperations()
         XCTAssertEqual(harness.sut.viewState.memoryState, .ready)
         XCTAssertEqual(harness.sut.viewState.phase, .listening)
         let starts = await harness.recognizer.startCount
-        XCTAssertEqual(starts, 1, "聞き取り中の保存再試行は開始し直さない")
+        XCTAssertEqual(starts, 1, "聞き取り中の会話復旧の再試行は開始し直さない")
         await harness.sut.shutdown()
     }
 

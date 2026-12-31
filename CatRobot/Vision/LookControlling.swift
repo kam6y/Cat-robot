@@ -4,7 +4,7 @@ import Foundation
 protocol LookControlling: ReplyTurnObserving {
     var isLooking: Bool { get }
     func capture(for id: MotionTurnID) async throws -> CameraSnapshot
-    /// Validate and release the pending image at the Tool return boundary.
+    /// Validate and release the pending image before handing it to the caller.
     func finishCapture(_ snapshot: CameraSnapshot, for id: MotionTurnID) -> Bool
     func setVisible(_ visible: Bool)
     func reset()

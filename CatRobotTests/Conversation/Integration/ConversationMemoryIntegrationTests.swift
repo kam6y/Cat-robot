@@ -5,24 +5,16 @@ import XCTest
 actor FakeConversationMemoryManager: ConversationMemoryManaging {
     private var state: ConversationMemoryState
     private var listeners: [AsyncStream<ConversationMemoryState>.Continuation] = []
-    private(set) var forgets = 0
     private(set) var prepareCount = 0
-    var failsForget = false
-    /// 指定すると forgetConversation がこのゲートで待つ（削除中の操作を再現する）。
-    private let forgetGate: ConversationTestGate?
     private let prepareGate: ConversationTestGate?
-    init(state: ConversationMemoryState = .ready, forgetGate: ConversationTestGate? = nil,
-         prepareGate: ConversationTestGate? = nil) {
+    init(state: ConversationMemoryState = .ready, prepareGate: ConversationTestGate? = nil) {
         self.state = state
-        self.forgetGate = forgetGate
         self.prepareGate = prepareGate
     }
-    func setForgetFailure(_ value: Bool) { failsForget = value }
     func prepareMemory() async throws {
         prepareCount += 1
         await prepareGate?.wait()
-        if case .restoreFailed(let error) = state { throw error }
-        if case .forgetFailed = state { throw ConversationMemoryError.unavailable }
+        if state == .restoreFailed { throw ConversationMemoryError.unavailable }
     }
     func memoryState() -> ConversationMemoryState { state }
     func memoryUpdates() -> AsyncStream<ConversationMemoryState> {
@@ -34,90 +26,40 @@ actor FakeConversationMemoryManager: ConversationMemoryManaging {
         state = value
         for listener in listeners { listener.yield(value) }
     }
-    func retryMemoryOperation() async throws {
-        if case .forgetFailed = state { try await forgetConversation() }
-        else { publish(.ready) }
-    }
-    func forgetConversation() async throws {
-        forgets += 1
-        await forgetGate?.wait()
-        if failsForget { publish(.forgetFailed(.unavailable)); throw ConversationMemoryError.unavailable }
-        publish(.ready)
-    }
+    func retryMemoryOperation() async throws { publish(.ready) }
 }
 
 @MainActor
 final class ConversationMemoryIntegrationTests: XCTestCase {
     func testRestoreFailureBlocksVoiceAndTypedReply() async {
         for typed in [false, true] {
-            let memory = FakeConversationMemoryManager(state: .restoreFailed(.unavailable))
+            let memory = FakeConversationMemoryManager(state: .restoreFailed)
             let harness = ConversationHarness(memory: memory)
             if typed { await harness.sut.submitTypedText("こんにちは") }
             else { await harness.sut.startConversation() }
             XCTAssertEqual(harness.sut.viewState.phase, .paused)
-            XCTAssertEqual(harness.sut.viewState.memoryState, .restoreFailed(.unavailable))
+            XCTAssertEqual(harness.sut.viewState.memoryState, .restoreFailed)
             XCTAssertFalse(harness.calls.values.contains(.startRecognizer))
             let prompts = await harness.reply.prompts
             XCTAssertTrue(prompts.isEmpty)
             await harness.sut.shutdown()
         }
     }
-    func testUnsavedWarningSurvivesReplyAndPauseAndRetry() async {
-        let memory = FakeConversationMemoryManager(state: .unsaved)
+
+    func testRetryAfterRestoreFailureAllowsTypedReplyWithoutStartingCapture() async {
+        let memory = FakeConversationMemoryManager(state: .restoreFailed)
         let harness = ConversationHarness(memory: memory)
-        await harness.sut.submitTypedText("こんにちは")
-        XCTAssertFalse(harness.sut.viewState.caption.isEmpty)
-        XCTAssertEqual(harness.sut.viewState.memoryState, .unsaved)
+        await harness.sut.startConversation()
         await harness.sut.sceneBecameInactive()
-        XCTAssertEqual(harness.sut.viewState.memoryState, .unsaved)
+        XCTAssertFalse(harness.sut.viewState.allowsTypedSubmission)
         await harness.sut.retryMemoryOperation()
         XCTAssertEqual(harness.sut.viewState.memoryState, .ready)
         XCTAssertEqual(harness.sut.viewState.phase, .paused)
-        await harness.sut.shutdown()
-    }
-    func testWarningSurvivesGenerationFailure() async {
-        let memory = FakeConversationMemoryManager(state: .unsaved)
-        let harness = ConversationHarness(memory: memory, replySnapshots: nil)
-        let turn = Task { await harness.sut.submitTypedText("こんにちは") }
-        await harness.reply.waitUntilPromptCount(1)
-        await harness.reply.fail(.modelGenerationFailed)
-        await turn.value
-        XCTAssertEqual(harness.sut.viewState.phase, .failed(.modelGenerationFailed))
-        XCTAssertEqual(harness.sut.viewState.memoryState, .unsaved)
-        XCTAssertNotNil(ConversationMemoryPresentation(state: harness.sut.viewState.memoryState).message)
-        await harness.sut.shutdown()
-    }
-
-    func testForgetConfirmationAndSuccessfulForgetClearVisibleText() async {
-        let memory = FakeConversationMemoryManager()
-        let harness = ConversationHarness(memory: memory)
+        XCTAssertTrue(harness.sut.viewState.allowsTypedSubmission)
         await harness.sut.submitTypedText("こんにちは")
-        harness.sut.updateTypedText("送信前の文")
-        let before = await memory.forgets
-        XCTAssertEqual(before, 0)
-        XCTAssertFalse(harness.sut.viewState.caption.isEmpty)
-        await harness.sut.forgetConversation()
-        XCTAssertEqual(harness.sut.viewState.caption, "")
-        XCTAssertEqual(harness.sut.viewState.typedText, "")
-        XCTAssertEqual(harness.sut.viewState.phase, .paused)
-        XCTAssertNotNil(harness.sut.viewState.memoryNotice)
-        let after = await memory.forgets
-        XCTAssertEqual(after, 1)
-        await harness.sut.shutdown()
-    }
-    func testFailedForgetDoesNotAnnounceSuccessAndRetryClearsText() async {
-        let memory = FakeConversationMemoryManager()
-        let harness = ConversationHarness(memory: memory)
-        await harness.sut.submitTypedText("覚えて")
-        await memory.setForgetFailure(true)
-        await harness.sut.forgetConversation()
-        XCTAssertNil(harness.sut.viewState.memoryNotice)
-        XCTAssertEqual(harness.sut.viewState.memoryState, .forgetFailed(.unavailable))
-        XCTAssertFalse(harness.sut.viewState.allowsTypedSubmission)
-        await memory.setForgetFailure(false)
-        await harness.sut.retryMemoryOperation()
-        XCTAssertEqual(harness.sut.viewState.caption, "")
-        XCTAssertEqual(harness.sut.viewState.phase, .paused)
+        let prompts = await harness.reply.prompts
+        XCTAssertEqual(prompts, ["こんにちは"])
+        XCTAssertFalse(harness.calls.values.contains(.startRecognizer))
         await harness.sut.shutdown()
     }
 }

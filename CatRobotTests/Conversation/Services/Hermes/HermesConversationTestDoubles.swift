@@ -247,6 +247,11 @@ actor DeviceActionRecorder {
     }
 }
 
+func hermesDeltaLine(_ text: String, run: String) -> String {
+    let data = try! JSONSerialization.data(withJSONObject: ["event": "message.delta", "run_id": run, "delta": text])
+    return "data: " + String(decoding: data, as: UTF8.self)
+}
+
 func hermesRun(_ id: String, _ status: String, output: String? = nil) -> FakeHermesServer.Reply {
     var fields = ["run_id": id, "status": status, "session_id": "s"]
     fields["output"] = output

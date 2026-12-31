@@ -148,7 +148,6 @@ struct ResponseLatencyDeviceBenchmark {
     private struct Replay: ReplyGenerating {
         let fixture: Fixture
         var supportsStableReplyPrefix: Bool { true }
-        func prewarm() async {}
         func reset() async {}
         func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
             let pair = AsyncThrowingStream<String, Error>.makeStream()

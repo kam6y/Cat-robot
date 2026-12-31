@@ -67,7 +67,7 @@ struct OnboardingView: View {
                   systemImage: "cloud")
             point("聞き取りと読み上げはこのiPhoneの中。マイクは会話画面を開いている間と、設定で呼びかけを声で入力するときだけ使います。「新しい会話を始める」は Hermes で新しい会話に切り替えます。前の会話を Hermes から消すことはしません",
                   systemImage: "iphone")
-            point("AIの返事は間違うことがあります。利用料は作者の負担です", systemImage: "exclamationmark.triangle")
+            point("AIの返事は間違うことがあります。利用料金は接続先の契約によって異なります", systemImage: "exclamationmark.triangle")
             Text("呼びかけの言葉（初めは「\(AddresseePolicy.defaultWakePhrase)」）を入れるか、画面を見て話しかけると返答します。顔の判定はiPhone内だけで行います。呼びかけ・カメラの許可・この説明は「設定」で確認できます")
                 .font(.footnote)
                 .foregroundStyle(.secondary)

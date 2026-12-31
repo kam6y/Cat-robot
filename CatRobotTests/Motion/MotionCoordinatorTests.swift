@@ -12,10 +12,10 @@ final class MotionCoordinatorTests: XCTestCase {
         face.setConversationPhase(.thinking)
         h.motion.beginTurn(turn)
         face.beginTurn(turn)
-        let provider = RobotConversationToolProvider(motion: h.motion, expressions: face)
+        let device = RobotDeviceActionPerformer(motion: h.motion, expressions: face)
         let actions = HermesDeviceActions(look: nil, moveHead: .init(gesture: "nod", intensity: "small", repeats: 1),
                                           express: .init(expression: "happy", holdSeconds: 2))
-        _ = try await MotionTurnContext.$current.withValue(turn) { try await provider.perform(actions) }
+        _ = try await device.perform(actions, in: turn)
         await h.drain()
         XCTAssertEqual(h.gestureCommands.count, 1)
         XCTAssertEqual(face.heldExpression, .happy)

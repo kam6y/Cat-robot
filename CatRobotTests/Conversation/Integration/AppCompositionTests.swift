@@ -247,7 +247,7 @@ final class AppCompositionTests: XCTestCase {
         let recognizerPreparations = await harness.recognizer.prepareCount
         let recognizerStarts = await harness.recognizer.startCount
         let audioActivations = await harness.audio.activateCount
-        let replyPrewarms = await harness.reply.prewarmCount
+        let prompts = await harness.reply.prompts
         let memoryLoads = await memory.prepareCount
         XCTAssertEqual(microphoneRequests, 0)
         XCTAssertEqual(availabilityChecks, 0)
@@ -255,7 +255,7 @@ final class AppCompositionTests: XCTestCase {
         XCTAssertEqual(recognizerPreparations, 0)
         XCTAssertEqual(recognizerStarts, 0)
         XCTAssertEqual(audioActivations, 0)
-        XCTAssertEqual(replyPrewarms, 0)
+        XCTAssertTrue(prompts.isEmpty)
         XCTAssertEqual(memoryLoads, 0)
         XCTAssertEqual(source.requests, 0)
         XCTAssertTrue(source.starts.isEmpty)

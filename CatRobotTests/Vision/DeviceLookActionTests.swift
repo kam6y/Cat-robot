@@ -1,19 +1,16 @@
 import CoreGraphics
-import FoundationModels
 import XCTest
 @testable import CatRobot
 
 @MainActor
-final class LookToolTests: XCTestCase {
-    func testSpeechAfterCameraCompletionKeepsIndicationThroughToolHandoff() async throws {
+final class DeviceLookActionTests: XCTestCase {
+    func testSpeechAfterCameraCompletionKeepsIndicationThroughTheHandoff() async throws {
         let h = LookHarness(), turn = h.begin()
         let gate = ConversationTestGate()
         addTeardownBlock { await gate.open() }
         let look = GatedLookHandoff(base: h.look, gate: gate)
         let task = Task {
-            try await MotionTurnContext.$current.withValue(turn) {
-                try await LookTool(look: look).call(arguments: .init(purpose: "確認"))
-            }
+            try await photographer(look).perform(.photo, in: turn)
         }
         await robotDrain()
         await h.clock.advance(by: 0.1)
@@ -23,13 +20,13 @@ final class LookToolTests: XCTestCase {
         XCTAssertTrue(look.isLooking)
         await gate.open()
         let output = try await task.value
-        XCTAssertNotNil(output.image)
+        XCTAssertNotNil(output.jpeg)
         XCTAssertTrue(look.isLooking)
         look.generationFinished(turn, outcome: .success)
         XCTAssertFalse(look.isLooking)
     }
 
-    func testCameraInvalidatedAfterCompletionCannotReturnToolImage() async throws {
+    func testCameraInvalidatedAfterCompletionCannotReturnTheImage() async throws {
         for action in ["heat", "hidden", "permission", "shutdown", "expired"] {
             let clock = ManualRobotClock(), source = FakeFaceCaptureSource()
             let camera = ConversationCamera(source: source, clock: clock)
@@ -42,14 +39,12 @@ final class LookToolTests: XCTestCase {
             let turn = MotionTurnID()
             look.beginTurn(turn)
             let task = Task {
-                try await MotionTurnContext.$current.withValue(turn) {
-                    try await LookTool(look: look).call(arguments: .init(purpose: "確認"))
-                }
+                try await photographer(look).perform(.photo, in: turn)
             }
             await robotDrain()
             await clock.advance(by: 0.1)
             try completeSnapshot(source, clock: clock)
-            await gate.waitUntilEntered() // camera and coordinator succeeded; Tool has not resumed.
+            await gate.waitUntilEntered() // camera and coordinator succeeded; the performer has not resumed.
             XCTAssertEqual(source.stops, 1)
             switch action {
             case "heat": camera.setThermalState(.serious)
@@ -60,7 +55,7 @@ final class LookToolTests: XCTestCase {
             }
             await gate.open()
             let result = try await task.value
-            XCTAssertNil(result.image, action)
+            XCTAssertNil(result.jpeg, action)
             XCTAssertFalse(base.isLooking, action)
             base.reset()
             camera.shutdown()
@@ -79,9 +74,7 @@ final class LookToolTests: XCTestCase {
         let turn = MotionTurnID()
         look.beginTurn(turn)
         let old = Task {
-            try await MotionTurnContext.$current.withValue(turn) {
-                try await LookTool(look: look).call(arguments: .init(purpose: "古い画像"))
-            }
+            try await photographer(look).perform(.photo, in: turn)
         }
         await robotDrain()
         await clock.advance(by: 0.1)
@@ -98,87 +91,42 @@ final class LookToolTests: XCTestCase {
         XCTAssertTrue(base.isLooking)
         await gate.open()
         let stale = try await old.value
-        XCTAssertNil(stale.image)
+        XCTAssertNil(stale.jpeg)
         XCTAssertTrue(base.isLooking)
         base.reset()
         camera.shutdown()
     }
 
-    func testRealSDKReceivesOneImageAndContinuesTheSameReply() async throws {
-        let camera = ImmediateSnapshotCamera()
-        let look = LookCoordinator(camera: camera, clock: SystemRobotClock())
-        look.setVisible(true)
-        let turn = MotionTurnID()
-        look.beginTurn(turn)
-        let session = makeLookSession(look)
-        let result = try await MotionTurnContext.$current.withValue(turn) {
-            try await session.respond(to: "これ何？")
-        }
-        XCTAssertEqual(result.content, "done")
-        XCTAssertEqual(camera.requests, 1)
-        let images = lookToolImages(session.transcript)
-        XCTAssertEqual(images.count, 1)
-        XCTAssertEqual(images.first?.cgImage.width, 4)
-        XCTAssertEqual(images.first?.orientation, .up)
-        XCTAssertNil(images.first?.url)
-        XCTAssertTrue(look.isLooking)
-        look.generationFinished(turn, outcome: .success)
-        XCTAssertFalse(look.isLooking)
-    }
-
-    func testPermissionFailureIsTextOnlyAndDoesNotFailGeneration() async throws {
-        let camera = ImmediateSnapshotCamera(error: .permissionRequired)
-        let look = LookCoordinator(camera: camera, clock: SystemRobotClock())
-        look.setVisible(true)
-        let turn = MotionTurnID()
-        look.beginTurn(turn)
-        let session = makeLookSession(look)
-        let result = try await MotionTurnContext.$current.withValue(turn) {
-            try await session.respond(to: "見て")
-        }
-        XCTAssertEqual(result.content, "done")
-        XCTAssertTrue(lookToolImages(session.transcript).isEmpty)
-        let messages = session.transcript.flatMap { entry -> [String] in
-            guard case let .toolOutput(output) = entry else { return [] }
-            return output.segments.compactMap { if case let .text(text) = $0 { return text.content }; return nil }
-        }
-        XCTAssertTrue(messages.joined().contains("カメラを許可"))
-        XCTAssertFalse(look.isLooking)
-    }
-
     func testMissingOldAndHiddenScopesCannotCapture() async throws {
         let h = LookHarness(), old = h.begin()
-        let tool = LookTool(look: h.look)
-        let missing = try await tool.call(arguments: .init(purpose: "確認"))
-        XCTAssertNil(missing.image)
+        let device = photographer(h.look)
+        let missing = try await device.perform(.photo)
+        XCTAssertNil(missing.jpeg)
+        XCTAssertEqual(missing.cameraMessage, "この返答では画像を取得できません")
         let next = h.begin()
-        let stale = try await MotionTurnContext.$current.withValue(old) {
-            try await tool.call(arguments: .init(purpose: "確認"))
-        }
-        XCTAssertNil(stale.image)
+        let stale = try await device.perform(.photo, in: old)
+        XCTAssertNil(stale.jpeg)
         h.look.setVisible(false)
-        let hidden = try await MotionTurnContext.$current.withValue(next) {
-            try await tool.call(arguments: .init(purpose: "確認"))
-        }
-        XCTAssertNil(hidden.image)
+        let hidden = try await device.perform(.photo, in: next)
+        XCTAssertNil(hidden.jpeg)
         XCTAssertEqual(h.camera.requests, 0)
     }
 
-    func testCancelledToolThrowsCancellationInsteadOfReturningImage() async throws {
+    func testCancelledCaptureThrowsCancellationInsteadOfReturningImage() async throws {
         let h = LookHarness(), turn = h.begin()
-        let task = Task {
-            try await MotionTurnContext.$current.withValue(turn) {
-                try await LookTool(look: h.look).call(arguments: .init(purpose: "確認"))
-            }
-        }
+        let task = Task { try await photographer(h.look).perform(.photo, in: turn) }
         await robotDrain()
         await h.clock.advance(by: 0.1)
         task.cancel()
         await robotDrain()
         try h.camera.complete()
-        do { _ = try await task.value; XCTFail("Cancelled tool returned an output") }
+        do { _ = try await task.value; XCTFail("A cancelled capture returned an image") }
         catch { XCTAssertTrue(error is CancellationError) }
         XCTAssertFalse(h.look.isLooking)
+    }
+
+    private func photographer(_ look: any LookControlling) -> RobotDeviceActionPerformer {
+        RobotDeviceActionPerformer(motion: NoopRobotMotionController(), look: look)
     }
 }
 
@@ -192,22 +140,6 @@ final class ImmediateSnapshotCamera: CameraSnapshotProviding {
         requests += 1
         if let error { throw error }
         return .init(generation: UUID(), capturedAt: 0, image: try makeCameraTestImage())
-    }
-}
-
-@MainActor
-func makeLookSession(_ look: any LookControlling) -> LanguageModelSession {
-    LanguageModelSession(model: ToolProbeLanguageModel(toolName: "look", argumentsJSON: "{\"purpose\":\"目の前を確認\"}"),
-                         tools: [LookTool(look: look)])
-}
-
-func lookToolImages(_ transcript: Transcript) -> [Transcript.ImageAttachment] {
-    transcript.flatMap { entry -> [Transcript.ImageAttachment] in
-        guard case let .toolOutput(output) = entry else { return [] }
-        return output.segments.compactMap { segment in
-            if case let .attachment(attachment) = segment, case let .image(image) = attachment.content { return image }
-            return nil
-        }
     }
 }
 

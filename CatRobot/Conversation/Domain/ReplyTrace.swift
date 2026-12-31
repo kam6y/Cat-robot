@@ -2,10 +2,9 @@ import Foundation
 
 enum ReplyTracePoint: String, Codable, Sendable {
     case captureBoundary, captureClosed
-    case request, firstCaption, firstSentence, generationFinished, streamFinished
+    case request, firstCaption, firstSentence, streamFinished
     case hermesPostStarted, hermesRunAccepted, hermesFirstEventLine, hermesFirstDelta
-    case compactionStarted, compactionFinished, sessionStarted, sessionFinished
-    case saveStarted, saveFinished, speechEnqueued, speechStarted, speechFinished, finished
+    case speechEnqueued, speechStarted, speechFinished, finished
     case firstCandidate, preparationStarted, preparationFinished, preparationUsed, preparationDiscarded
     case synthesisStarted, synthesisFinished, toolStarted, toolFinished
 }
@@ -14,10 +13,10 @@ enum ReplyTraceTool: String, Codable, Sendable {
     case moveHead = "move_head"
 }
 enum ReplyTraceOutcome: String, Codable, Sendable {
-    case success, cancelled, generationFailure, speechFailure, saveWarning, noResponse
+    case success, cancelled, generationFailure, speechFailure, noResponse
 }
 enum ReplySpeechPart: String, Codable, Sendable { case first, remainder, full }
-enum ReplySpeechStartSource: String, Codable, Sendable { case started, willSpeakFallback }
+enum ReplySpeechStartSource: String, Codable, Sendable { case started }
 struct ReplyTraceEvent: Codable, Sendable {
     let id: UUID
     let point: ReplyTracePoint
@@ -41,8 +40,6 @@ final class ReplyTrace: @unchecked Sendable {
     private var once: Set<String> = []
     private var intervals: [ReplyTracePoint: Int] = [:]
     private static let ends: [ReplyTracePoint: ReplyTracePoint] = [
-        .compactionFinished: .compactionStarted,
-        .sessionFinished: .sessionStarted, .saveFinished: .saveStarted,
         .preparationFinished: .preparationStarted, .synthesisFinished: .synthesisStarted,
         .toolFinished: .toolStarted
     ]
@@ -63,7 +60,7 @@ final class ReplyTrace: @unchecked Sendable {
                 if Self.ends.values.contains(point) { intervals[point, default: 0] += 1 }
             }
             switch point {
-            case .firstCaption, .firstSentence, .firstCandidate, .speechStarted, .generationFinished, .streamFinished:
+            case .firstCaption, .firstSentence, .firstCandidate, .speechStarted, .streamFinished:
                 guard once.insert(point.rawValue + (part?.rawValue ?? "") + (sentenceOrdinal.map(String.init) ?? "")).inserted else { return }
             default: break
             }

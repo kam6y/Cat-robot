@@ -1,6 +1,4 @@
 import Foundation
-import ImageIO
-import UniformTypeIdentifiers
 
 /// A control response starts the assistant message: line 1 is the marker, line 2 one JSON object, line 3 onward the speech.
 /// Ordinary replies are never scanned for commands. Only `look` needs the device result before the answer, so a
@@ -105,9 +103,10 @@ private extension VolumeRequest {
 }
 
 // 早く始めた指示と確定した指示を、部品（look・首・表情）ごとに比べる。同じ部品はもう一度は動かさない。
+// 比べるのも動かすのも、同じ request を使う。
 extension HermesDeviceActions: Equatable {}
 extension HermesDeviceActions.Movement: Equatable {
-    private var request: RobotMotionRequest? {
+    var request: RobotMotionRequest? {
         RobotMotionRequest(gestureName: gesture, intensityName: intensity, repeats: repeats, startsBeforeSpeech: true)
     }
 
@@ -119,7 +118,7 @@ extension HermesDeviceActions.Movement: Equatable {
     }
 }
 extension HermesDeviceActions.Expression: Equatable {
-    private var request: FaceExpressionRequest {
+    var request: FaceExpressionRequest {
         FaceExpressionRequest(expression: .normalized(expression), holdSeconds: holdSeconds ?? 3, startsBeforeSpeech: true)
     }
 
@@ -147,39 +146,4 @@ struct HermesDeviceFeedback: Sendable {
     var jpeg: Data?
     /// 音量を変えた結果。頼まれていないときと、確かめられなかったときは nil。
     var volume: VolumeResult?
-}
-
-extension RobotConversationToolProvider {
-    func perform(_ actions: HermesDeviceActions) async throws -> HermesDeviceFeedback {
-        var result = HermesDeviceFeedback()
-        try Task.checkCancellation()
-        if let move = actions.moveHead {
-            _ = try await MoveHeadTool(motion: motion, startsBeforeSpeech: true).call(arguments:
-                .init(gesture: move.gesture, intensity: move.intensity, repeats: move.repeats))
-        }
-        if let face = actions.express {
-            _ = try await ExpressTool(expressions: expressions, startsBeforeSpeech: true).call(arguments:
-                .init(expression: face.expression, hold_seconds: face.holdSeconds))
-        }
-        // 撮影と重なったら撮影だけにする。写真の答えを待つ間に音量だけが変わらない。
-        if actions.look != true, let request = actions.volume, request != .invalid {
-            result.volume = try await volume?.adjust(request) ?? .unavailable
-        }
-        if actions.look == true {
-            let capture = try await LookTool(look: look).call(arguments: .init(purpose: "この返答で目の前を確認する"))
-            if let image = capture.image {
-                // Encode the upright camera pixels in memory. No source file, EXIF or location metadata is copied.
-                let data = NSMutableData()
-                if let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) {
-                    CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.75] as CFDictionary)
-                    if CGImageDestinationFinalize(destination) { result.jpeg = data as Data }
-                }
-                result.cameraMessage = result.jpeg == nil ? "カメラの画像を送信できませんでした。" : capture.message
-            } else {
-                result.cameraMessage = capture.message
-            }
-        }
-        try Task.checkCancellation()
-        return result
-    }
 }

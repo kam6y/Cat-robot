@@ -1,6 +1,6 @@
 import Foundation
 
-/// Observes the final routed stream; memory and cached model sessions remain owned by the base service.
+/// Observes the reply stream. The base service owns the conversation session.
 struct MotionReplyGenerator: ReplyGenerating {
     let base: any ReplyGenerating
     let motion: any ReplyTurnObserving
@@ -10,7 +10,6 @@ struct MotionReplyGenerator: ReplyGenerating {
         self.base = base
         self.motion = motion
     }
-    func prewarm() async { await base.prewarm() }
     func reset() async { await base.reset() }
 
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {

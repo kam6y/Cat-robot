@@ -90,16 +90,16 @@ final class HermesDeviceActionsTests: XCTestCase {
     func testVolumeIsAdjustedThroughTheRobotButNeverWithACaptureOrAnUnreadableRequest() async throws {
         let audio = VolumeOutputFake(), h = RobotLinkHarness()
         await h.connectReady(status: robotStatus(flags: [.link, .volumeReady]), capabilities: 6)
-        let tools = RobotConversationToolProvider(
+        let device = RobotDeviceActionPerformer(
             motion: MotionControllerSpy(), volume: VolumeController(link: h.link, audio: audio, clock: h.clock))
         for ignored in [#"{"look":true,"volume":{"steps":1}}"#, #"{"volume":{"steps":30}}"#] {
-            let feedback = try await tools.perform(try control(ignored))
+            let feedback = try await device.perform(try control(ignored))
             XCTAssertNil(feedback.volume, ignored)
         }
         XCTAssertTrue(h.transport.commands.isEmpty)
 
         let actions = try control(#"{"volume":{"steps":-1}}"#)
-        let adjusting = Task { try await tools.perform(actions) }
+        let adjusting = Task { try await device.perform(actions) }
         await h.drain()
         XCTAssertEqual(h.transport.commands, [.volume(.down)])
         audio.outputVolume = 0.45
@@ -107,7 +107,7 @@ final class HermesDeviceActionsTests: XCTestCase {
         let feedback = try await adjusting.value
         XCTAssertEqual(feedback.volume, .changed)
 
-        let withoutRobot = try await RobotConversationToolProvider(motion: MotionControllerSpy()).perform(actions)
+        let withoutRobot = try await RobotDeviceActionPerformer(motion: MotionControllerSpy()).perform(actions)
         XCTAssertEqual(withoutRobot.volume, .unavailable)
     }
 
@@ -127,7 +127,7 @@ final class HermesDeviceActionsTests: XCTestCase {
         let motion = MotionControllerSpy(), face = FaceExpressionHarness()
         let camera = ImmediateSnapshotCamera()
         let look = LookCoordinator(camera: camera, clock: SystemRobotClock())
-        let tools = RobotConversationToolProvider(motion: motion, expressions: face.sut, look: look)
+        let device = RobotDeviceActionPerformer(motion: motion, expressions: face.sut, look: look)
         let turn = MotionTurnID()
         look.setVisible(true)
         look.beginTurn(turn)
@@ -136,7 +136,7 @@ final class HermesDeviceActionsTests: XCTestCase {
         CAROT_ACTIONS
         {"look":true,"move_head":{"gesture":"nod","intensity":"small","repeats":2},"express":{"expression":"happy"}}
         """))
-        let feedback = try await MotionTurnContext.$current.withValue(turn) { try await tools.perform(plan.actions) }
+        let feedback = try await device.perform(plan.actions, in: turn)
         XCTAssertEqual(motion.reservations.map(\.turn), [turn])
         // Hermes の動作は読み上げを待たずに始める（利用者の決定、2026-11-27）。
         XCTAssertEqual(motion.reservations.first?.request,
@@ -154,15 +154,15 @@ final class HermesDeviceActionsTests: XCTestCase {
     func testNoCaptureWhenOnlyExpressionRequestedOrTurnScopeMissing() async throws {
         let camera = ImmediateSnapshotCamera()
         let look = LookCoordinator(camera: camera, clock: SystemRobotClock())
-        let tools = RobotConversationToolProvider(motion: MotionControllerSpy(), look: look)
+        let device = RobotDeviceActionPerformer(motion: MotionControllerSpy(), look: look)
         let turn = MotionTurnID()
         look.setVisible(true)
         look.beginTurn(turn)
         let plan = try XCTUnwrap(HermesDeviceActions.parse("CAROT_ACTIONS\n{\"express\":{\"expression\":\"sorry\"}}\nごめんね"))
-        let feedback = try await MotionTurnContext.$current.withValue(turn) { try await tools.perform(plan.actions) }
+        let feedback = try await device.perform(plan.actions, in: turn)
         XCTAssertNil(feedback.jpeg)
         let outsideTurn = try XCTUnwrap(HermesDeviceActions.parse("CAROT_ACTIONS\n{\"look\":true}"))
-        let rejected = try await tools.perform(outsideTurn.actions)
+        let rejected = try await device.perform(outsideTurn.actions)
         XCTAssertNil(rejected.jpeg)
         XCTAssertEqual(rejected.cameraMessage, "この返答では画像を取得できません")
         XCTAssertEqual(camera.requests, 0)

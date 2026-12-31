@@ -111,7 +111,7 @@ struct HermesConnectionSettingsPane: View {
     let settings: HermesConnectionSettings
     @State private var draft: HermesConnectionSettings.Draft
     private var endpointText: String { draft.endpointText }
-    @State private var status: (draft: String, message: String)?
+    @State private var status: (revision: UUID, message: String)?
     @State private var isWorking = false
 
     init(settings: HermesConnectionSettings) {
@@ -137,7 +137,7 @@ struct HermesConnectionSettingsPane: View {
                     .autocorrectionDisabled()
                     .accessibilityLabel("API キー")
                     .accessibilityIdentifier(ConversationSettingsIdentifier.hermesAPIKeyField.rawValue)
-                Text(keyStatus)
+                Text(connectionGuidance)
                     .foregroundStyle(.secondary)
             } header: { Text("API キー") } footer: {
                 Text("キーは接続先ごとにこの iPhone のキーチェーンに保存し、ほかの接続先へは送りません。接続先を変えたら、その接続先のキーを入力してください。")
@@ -149,21 +149,22 @@ struct HermesConnectionSettingsPane: View {
                 Button("この接続先のキーを削除", role: .destructive, action: deleteKey)
                     .disabled(isWorking || !settings.hasSavedKey(for: endpointText))
                     .accessibilityIdentifier(ConversationSettingsIdentifier.hermesDeleteKeyButton.rawValue)
-                if let status, status.draft == endpointText { Text(status.message) }
-            } footer: {
-                Text("普段使いできる常設の HTTPS 接続先はまだ用意されていません。接続先とキーを設定しないと、通常の返事は使えません（ほかのモデルが代わりに答えることはありません）。")
+                if let status, status.revision == draft.revision { Text(status.message) }
             }
         }
         .task { await settings.refresh() }
     }
 
-    private var keyStatus: String {
-        guard let saved = settings.endpoint, saved == HermesConnectionSettings.endpoint(from: endpointText) else {
-            return "表示中の接続先はまだ保存されていません"
+    private var connectionGuidance: String {
+        guard let endpoint = draft.endpoint else {
+            return "会話にはHermesの接続先とAPIキーが必要です。両方を入力して保存してください。"
         }
-        return settings.hasSavedKey(for: endpointText)
-            ? "この接続先のキーはこの iPhone に保存されています"
-            : "この接続先のキーはまだ保存されていません"
+        guard settings.endpoint == endpoint, draft.apiKey.isEmpty else {
+            return "変更は保存するまで会話に反映されません。"
+        }
+        return settings.hasSavedKey
+            ? "接続先とAPIキーを保存済みです。次の返事からこの設定を使います。"
+            : "この接続先のAPIキーを確認できません。キーを入力して保存してください。"
     }
 
     private func save() {
@@ -179,32 +180,29 @@ struct HermesConnectionSettingsPane: View {
                       saved == submitted.endpoint else { return }
                 draft.apiKey = ""
                 draft.endpointText = saved.absoluteString
-                let message = settings.hasSavedKey(for: endpointText)
-                    ? "保存しました。次の返事からこの接続先を使います。"
-                    : "接続先を保存しました。この接続先の API キーを入力してください。"
-                status = (endpointText, message)
+                status = (draft.revision, "保存しました。")
             } catch HermesConnectionSettings.SaveError.invalidEndpoint {
-                status = (submitted.endpointText, "接続先は https で始まる URL（パス・クエリなし）で入力してください。")
+                status = (submitted.revision, "接続先は https で始まる URL（パス・クエリなし）で入力してください。")
             } catch HermesConnectionSettings.SaveError.invalidKey {
-                status = (submitted.endpointText, "API キーに使えない文字があります。空白や改行を含めずに入力してください。")
+                status = (submitted.revision, "API キーに使えない文字があります。空白や改行を含めずに入力してください。")
             } catch {
-                status = (submitted.endpointText, "キーを保存できませんでした。設定は変えていません。")
+                status = (submitted.revision, "キーを保存できませんでした。設定は変えていません。")
             }
         }
     }
 
     private func deleteKey() {
-        let draft = endpointText
+        let submitted = draft
         isWorking = true
         Task {
             defer { isWorking = false }
-            guard HermesConnectionSettings.endpoint(from: endpointText) == HermesConnectionSettings.endpoint(from: draft) else { return }
+            guard draft.endpoint == submitted.endpoint else { return }
             do {
-                if try await settings.deleteKey(for: draft) {
-                    status = (draft, "この接続先のキーを削除しました。")
+                if try await settings.deleteKey(for: submitted.endpointText) {
+                    status = (submitted.revision, "この接続先のキーを削除しました。")
                 }
             } catch {
-                status = (draft, "キーを削除できませんでした。")
+                status = (submitted.revision, "キーを削除できませんでした。")
             }
         }
     }

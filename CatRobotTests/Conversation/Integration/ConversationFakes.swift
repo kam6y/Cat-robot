@@ -25,7 +25,6 @@ enum ConversationTestCall: Equatable, Sendable {
     case prepareSpeaker
     case activateAudio
     case prepareRecognizer
-    case prewarmReply
     case startRecognizer
     case stopRecognizer
     case generateReply(String)
@@ -417,7 +416,6 @@ actor FakeReplyService: ReplyGenerating {
     private var continuations: [Continuation] = []
     private var promptWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
     private(set) var prompts: [String] = []
-    private(set) var prewarmCount = 0
     private(set) var resetCount = 0
 
     init(
@@ -428,11 +426,6 @@ actor FakeReplyService: ReplyGenerating {
         self.automaticSnapshots = automaticSnapshots
         self.resetGate = resetGate
         self.log = log
-    }
-
-    func prewarm() async {
-        prewarmCount += 1
-        log.append(.prewarmReply)
     }
 
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
@@ -704,7 +697,6 @@ final class ConversationHarness {
         replyOverride: (any ReplyGenerating)? = nil,
         replyTraceSink: any ReplyTraceSink = NoopReplyTraceSink(),
         memory: (any ConversationMemoryManaging)? = nil,
-        memoryPrepareGate: ConversationTestGate? = nil,
         /// 指定すると fake の代わりにこの分類器（共有factoryの実routerなど）をVMへ渡す。
         isFacingScreen: (@MainActor @Sendable () -> Bool)? = nil,
         microphoneAllowed: Bool = true,
@@ -776,14 +768,6 @@ final class ConversationHarness {
         )
         let teardownProbe = FakeServiceTeardown(gate: serviceTeardownGate)
         let latency = latency ?? FakeConversationLatencyTracker()
-        let effectiveMemory: any ConversationMemoryManaging
-        if let memory {
-            effectiveMemory = memory
-        } else if let memoryPrepareGate {
-            effectiveMemory = FakeConversationMemoryManager(prepareGate: memoryPrepareGate)
-        } else {
-            effectiveMemory = UnsupportedConversationMemoryManager()
-        }
 
         self.calls = calls
         self.now = now
@@ -805,7 +789,7 @@ final class ConversationHarness {
             audioSession: audio,
             latency: latency,
             replyTraceSink: replyTraceSink,
-            memory: effectiveMemory,
+            memory: memory ?? FakeConversationMemoryManager(),
             wakePhrase: { "猫ちゃん" },
             isFacingScreen: isFacingScreen ?? { attention.isFacingScreen },
             now: { now.value },

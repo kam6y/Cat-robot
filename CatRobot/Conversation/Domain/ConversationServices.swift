@@ -22,7 +22,6 @@ enum ReplyDraft: Sendable, Equatable {
 
 protocol ReplyGenerating: Sendable {
     var supportsStableReplyPrefix: Bool { get }
-    func prewarm() async
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error>
     /// 確定前の本文も届ける返事。nil なら確定した本文だけで、呼び出し側は `streamReply` を使う。
     /// ほかの `ReplyGenerating` を包む型は、必ずこれも転送する（既定の nil のままだと、確定前の文が黙って消える）。

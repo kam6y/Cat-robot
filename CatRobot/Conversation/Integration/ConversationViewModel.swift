@@ -107,7 +107,6 @@ final class ConversationViewModel {
 
     @ObservationIgnored private var memoryEventTask: Task<Void, Never>?
     @ObservationIgnored private var memoryActionInProgress = false
-    @ObservationIgnored private var forgettingMemory = false
     @ObservationIgnored private var noticeExpiryTask: Task<Void, Never>?
     @ObservationIgnored var onAddressedActivity: @MainActor () -> Void = {}
     @ObservationIgnored var onPhaseChange: @MainActor (ConversationPhase) -> Void = { _ in }
@@ -144,7 +143,7 @@ final class ConversationViewModel {
     /// rechecksAvailability は「もう一度確認」の操作だけが true にする（使えなかった会話モデルを開始の中で 1 回確かめ直す）。
     func startConversation(rechecksAvailability: Bool = false) async {
         guard !isShutdown, !isShuttingDown, !memoryActionInProgress,
-              !ConversationMemoryPresentation(state: viewState.memoryState).blocksConversation else { return }
+              !viewState.memoryPresentation.blocksConversation else { return }
         ensureMemoryEventConsumer()
         ensureAudioEventConsumer()
 
@@ -422,39 +421,9 @@ final class ConversationViewModel {
             for await state in await manager.memoryUpdates() {
                 guard !Task.isCancelled else { return }
                 guard let self else { return }
-                if !self.forgettingMemory { self.viewState.memoryState = state }
+                self.viewState.memoryState = state
             }
         }
-    }
-
-    /// 長期メモと短期の会話記憶を消す。失敗時は忘却の復旧経路を保つ。
-    func forgetConversation() async {
-        guard !memoryActionInProgress,
-              ConversationMemoryPresentation(state: viewState.memoryState).supportsForget else { return }
-        await performForgetConversation()
-    }
-
-    private func performForgetConversation() async {
-        guard !memoryActionInProgress, !isShutdown, !isShuttingDown else { return }
-        memoryActionInProgress = true
-        forgettingMemory = true
-        resetTurnPresentation(stopping: .newConversation)
-        viewState.memoryState = .forgetting
-        clearNotice()
-        defer { memoryActionInProgress = false; forgettingMemory = false }
-        await pauseConversation(force: true)
-        do {
-            try await dependencies.memory.forgetConversation()
-            viewState.caption = ""
-            viewState.provisionalTranscript = ""
-            viewState.typedText = ""
-            viewState.showsTypedInput = false
-            showNotice("会話の記憶を削除しました")
-        } catch {
-            // The service retains a blocking failure state. Never announce deletion.
-        }
-        viewState.memoryState = await dependencies.memory.memoryState()
-        transition(to: .paused)
     }
 
     /// 会話を新しく始め直す（Hermes では新しい session に替わる）。進行中のターンは取り消すが、
@@ -495,15 +464,10 @@ final class ConversationViewModel {
 
     func retryMemoryOperation() async {
         guard !memoryActionInProgress, !isShutdown, !isShuttingDown else { return }
-        if case .forgetFailed = viewState.memoryState {
-            await performForgetConversation()
-            return
-        }
         memoryActionInProgress = true
         defer { memoryActionInProgress = false }
         do { try await dependencies.memory.retryMemoryOperation() } catch {}
         viewState.memoryState = await dependencies.memory.memoryState()
-        // Retrying persistence never restarts capture or synthesis.
     }
 
     private func ensureAudioEventConsumer() {
@@ -563,8 +527,6 @@ final class ConversationViewModel {
             guard isCurrent(generation) else { return }
             recognizerPreparationAttempted = true
             try await dependencies.recognizer.prepare()
-            guard isCurrent(generation) else { return }
-            await dependencies.reply.prewarm()
             guard isCurrent(generation) else { return }
             try await startCapture(generation: generation, recognizerIsPrepared: true)
         } catch {
@@ -635,9 +597,6 @@ final class ConversationViewModel {
             guard isActiveOwner(owner), !Task.isCancelled else { return }
             viewState.memoryState = await dependencies.memory.memoryState()
             guard isActiveOwner(owner), !Task.isCancelled else { return }
-            await dependencies.reply.prewarm()
-            guard isActiveOwner(owner),
-                  !Task.isCancelled else { return }
             try await dependencies.speaker.prepare()
             guard isActiveOwner(owner),
                   !Task.isCancelled else { return }

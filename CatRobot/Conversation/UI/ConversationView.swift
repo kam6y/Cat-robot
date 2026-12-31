@@ -218,7 +218,7 @@ struct ConversationView: View {
         .menuOrder(.fixed)
         .accessibilityLabel("会話メニュー")
         .accessibilityIdentifier("conversationSettings")
-        .disabled(state.memoryState == .forgetting || isOpeningVoiceSettings)
+        .disabled(isOpeningVoiceSettings)
     }
 
     /// 猫そのものが一時停止 / 再開のボタン。画面が前面にある間は聞き取っているので、止めたいときだけ触る。
@@ -232,7 +232,7 @@ struct ConversationView: View {
             )
         }
         .buttonStyle(.plain)
-        .disabled(state.memoryPresentation.blocksConversation)
+        .disabled(!state.isSleeping && state.memoryPresentation.blocksConversation)
         .accessibilityLabel(accessibility.listeningAction)
         .accessibilityValue(accessibility.microphoneValue)
         .accessibilityHint(accessibility.listeningHint)
@@ -256,14 +256,11 @@ struct ConversationView: View {
             if let message = state.memoryPresentation.message {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(message).fixedSize(horizontal: false, vertical: true)
-                    if state.memoryPresentation.canRetry {
-                        Button(state.memoryState == .unsaved ? "保存を再試行" : "再試行", action: actions.retryMemory)
-                            .buttonStyle(.bordered).frame(minHeight: 44)
-                    }
-                    if state.memoryPresentation.offersNewConversation {
-                        Button("新しい会話を始める", action: actions.startNewConversation)
-                            .buttonStyle(.bordered).frame(minHeight: 44)
-                    }
+                    Button("再試行", action: actions.retryMemory)
+                        .buttonStyle(.bordered).frame(minHeight: 44)
+                    Button("新しい会話を始める", action: actions.startNewConversation)
+                        .disabled(state.isSleeping)
+                        .buttonStyle(.bordered).frame(minHeight: 44)
                 }
                 .accessibilityElement(children: .contain)
             }

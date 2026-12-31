@@ -54,6 +54,38 @@ final class HermesConversationExitTests: XCTestCase {
         await harness.sut.shutdown()
     }
 
+    func testRepeatedMissingSessionDuringSleepCanBeReplacedAfterWaking() async {
+        let records = InMemoryHermesSessionRecordStore(HermesSessionRecord(origin: connection.origin, sessionID: "catrobot-old", hasTurns: true))
+        let server = FakeHermesServer(history: Array(repeating: .json(404, #"{"error":{"code":"session_not_found"}}"#), count: 2))
+        let hermes = makeService(server, records: records)
+        let harness = ConversationHarness(replyOverride: hermes, memory: hermes)
+        let clock = ManualRobotClock()
+        let coordinator = ConversationAppCoordinator(viewModel: harness.sut,
+            wakeLock: TestIdleTimerStorage(initialValue: false).makeWakeLock(), idleClock: clock)
+        let actions = coordinator.makeActions(openSettings: {})
+        coordinator.beginConversation()
+        await coordinator.waitForOperations()
+        XCTAssertEqual(harness.sut.viewState.memoryState, .restoreFailed)
+        await clock.advance(by: Double(coordinator.inactivity.settings.sleepingMinutes) * 60)
+        await coordinator.waitForOperations()
+        actions.retryMemory()
+        await coordinator.waitForOperations()
+        XCTAssertEqual(coordinator.inactivity.state, .sleeping)
+        XCTAssertEqual(harness.sut.viewState.memoryState, .restoreFailed)
+        actions.toggleListening()
+        await coordinator.waitForOperations()
+        XCTAssertEqual(coordinator.inactivity.state, .awake)
+        XCTAssertFalse(harness.calls.values.contains(.startRecognizer))
+        let previous = await records.record
+        XCTAssertEqual(previous?.sessionID, "catrobot-old")
+        actions.startNewConversation()
+        await coordinator.waitForOperations()
+        let next = await records.record
+        XCTAssertEqual(next?.sessionID, "catrobot-s1")
+        XCTAssertEqual(harness.sut.viewState.phase, .listening)
+        await harness.sut.shutdown()
+    }
+
     /// Hermes に前の session が無い（restoreFailed）ときも、同じ出口で新しい session へ移って会話を続けられる。
     func testALostSessionOffersANewConversationThatUnblocksTheConversation() async throws {
         let records = InMemoryHermesSessionRecordStore(HermesSessionRecord(origin: connection.origin, sessionID: "catrobot-old", hasTurns: true))
@@ -65,11 +97,10 @@ final class HermesConversationExitTests: XCTestCase {
         let coordinator = makeCoordinator(harness)
 
         await harness.sut.submitTypedText("こんにちは")
-        let blocked = await harness.waitUntil(timeout: .seconds(3)) { harness.sut.viewState.memoryState == .restoreFailed(.unavailable) }
+        let blocked = await harness.waitUntil(timeout: .seconds(3)) { harness.sut.viewState.memoryState == .restoreFailed }
         XCTAssertTrue(blocked, "\(harness.sut.viewState.memoryState)")
         let presentation = harness.sut.viewState.memoryPresentation
         XCTAssertTrue(presentation.blocksConversation)
-        XCTAssertTrue(presentation.offersNewConversation)
         let message = try XCTUnwrap(presentation.message)
         XCTAssertFalse(message.contains("削除") || message.contains("消"), message)
 
