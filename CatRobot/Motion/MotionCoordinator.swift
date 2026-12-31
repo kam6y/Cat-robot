@@ -157,7 +157,7 @@ final class MotionCoordinator: RobotMotionControlling {
             record(.reserved, turn: id, result: .budgetExceeded)
             return .budgetExceeded
         }
-        if turn?.speechAt != nil || request.startsBeforeSpeech, active != nil, turn?.waitingSince == nil { turn?.waitingSince = clock.now }
+        if active != nil, turn?.waitingSince == nil { turn?.waitingSince = clock.now }
         record(.reserved, turn: id, result: .reserved)
         cancelAuto()
         service()
@@ -168,7 +168,6 @@ final class MotionCoordinator: RobotMotionControlling {
         refreshLinkState()
         guard turn?.id == id, turn?.valid == true, turn?.speechAt == nil else { return }
         turn?.speechAt = clock.now
-        if active != nil { turn?.waitingSince = clock.now }
         record(.speechStarted, turn: id)
         cancelAuto()
         resetPowerOff()
@@ -444,7 +443,7 @@ final class MotionCoordinator: RobotMotionControlling {
     private func receive(_ next: RobotLinkSnapshot) {
         let connectionChanged = snapshot.connectionID != next.connectionID
         if next.wakeMotionDeadline > snapshot.wakeMotionDeadline {
-            // Do not replay an earlier gesture when speech or a pending limits read finally starts.
+            // Do not replay an earlier gesture when the work it waits for finally ends.
             turn?.pending.removeAll()
             turn?.waitingSince = nil
             cancelAuto()
@@ -523,7 +522,7 @@ final class MotionCoordinator: RobotMotionControlling {
            mode == .conversation || mode == .settings { applyStrengthIfNeeded() }
         if automatic == nil, !hasCommandInFlight,
            mode == .conversation, atRest || ownsTracking, turn?.valid == true,
-           var next = turn?.pending.first, turn?.speechAt != nil || next.request.startsBeforeSpeech,
+           var next = turn?.pending.first,
            let limits = snapshot.limits, let status = snapshot.status {
             let prediction = estimate(next.request, limits: limits, current: status)
             if next.ordinal > 1, turn!.completedSeconds + prediction > 4 + 0.000_001 {

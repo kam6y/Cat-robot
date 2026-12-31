@@ -44,7 +44,7 @@ final class DeviceNeckActionTests: XCTestCase {
             for intensity in RobotIntensity.allCases {
                 _ = try await device.perform(.neck(gesture.rawValue.uppercased(), intensity.rawValue, repeats: nil), in: turn)
                 XCTAssertEqual(spy.reservations.last?.request,
-                               .init(gesture: gesture, intensity: intensity, repeats: 1, startsBeforeSpeech: true))
+                               .init(gesture: gesture, intensity: intensity, repeats: 1))
                 XCTAssertEqual(spy.reservations.last?.turn, turn)
             }
         }

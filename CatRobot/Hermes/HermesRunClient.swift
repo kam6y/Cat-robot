@@ -47,11 +47,12 @@ actor HermesRunClient {
     // Forward the caller’s isolation so its final session check and transport handoff stay on the same actor.
     func createRun(input: String, sessionID: String, idempotencyKey: UUID, instructions: String? = nil,
                    options: HermesRunOptions? = nil, image: Data? = nil,
+                   onSubmit: (@Sendable () -> Void)? = nil,
                    isolation: isolated (any Actor)? = nil) async throws -> HermesRunHandle {
         guard HermesIdentifier.isValid(sessionID) else { throw HermesClientError.invalidSessionID }
         let content: RunContent = image.map { .withImage(text: input, jpeg: $0) } ?? .text(input)
         return try await postRun(ModelInput(input: content, sessionID: sessionID, instructions: instructions, options: options),
-                                 idempotencyKey: idempotencyKey, isolation: isolation)
+                                 idempotencyKey: idempotencyKey, onSubmit: onSubmit, isolation: isolation)
     }
 
     /// run が終わったこと（承認の待ちを含む）を event stream で待つ。この run の返事の文字の差分と区切りは onProgress に渡す。
@@ -109,12 +110,13 @@ actor HermesRunClient {
     }
 
     private func postRun(_ input: some Encodable, idempotencyKey: UUID,
+                         onSubmit: (@Sendable () -> Void)? = nil,
                          isolation: isolated (any Actor)? = nil) async throws -> HermesRunHandle {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
         let response = try await send("POST", path: "v1/runs", expectedStatus: 202,
                                       headers: ["Content-Type": "application/json", "Idempotency-Key": idempotencyKey.uuidString],
-                                      body: encoder.encode(input), isolation: isolation)
+                                      body: encoder.encode(input), onSubmit: onSubmit, isolation: isolation)
         let payload = try Self.decodeRun(response.body)
         return HermesRunHandle(runID: payload.run_id, status: .init(rawValue: payload.status), replayed: payload.replayed ?? false)
     }
@@ -124,7 +126,30 @@ actor HermesRunClient {
         let response = try await send("GET", path: "v1/runs/\(id)", expectedStatus: 200, timeout: timeout)
         let payload = try Self.decodeRun(response.body)
         guard payload.run_id == id else { throw HermesClientError.malformedResponse }
-        return HermesRunState(runID: id, status: .init(rawValue: payload.status), sessionID: payload.session_id, output: payload.output)
+        var result = HermesRunState(runID: id, status: .init(rawValue: payload.status),
+                                    sessionID: payload.session_id, output: payload.output)
+        if result.status == .unknown,
+           let execution = try? JSONDecoder().decode(HermesExecution.self, from: response.body), execution.isValid {
+            result.execution = execution
+        }
+        return result
+    }
+
+    /// Only the explicit run_not_found response settles a forgotten receipt. Other 404s are errors.
+    func recoveryStatus(id: String) async throws -> HermesRunState? {
+        do { return try await run(id: id) }
+        catch HermesClientError.runNotFound { return nil }
+    }
+
+    /// An acknowledgement is not a terminal result. The owner must still poll this run.
+    func resolveUnknown(id: String, execution: HermesExecution, isolation: isolated (any Actor)?) async throws {
+        guard HermesIdentifier.isValid(id), execution.isValid else { throw HermesClientError.malformedResponse }
+        let response = try await send("POST", path: "v1/runs/\(id)/resolve-unknown", expectedStatus: 200,
+                                      headers: ["Content-Type": "application/json"], body: JSONEncoder().encode(execution),
+                                      isolation: isolation)
+        guard (try? JSONDecoder().decode(StopPayload.self, from: response.body))?.run_id == id else {
+            throw HermesClientError.malformedResponse
+        }
     }
 
     /// stop の応答が告げた status（stopping、またはすでに終わっていた run の terminal）。応答に無ければ nil。
@@ -165,8 +190,10 @@ actor HermesRunClient {
 
     private func send(_ method: String, path: String, expectedStatus: Int? = nil,
                       headers: [String: String] = [:], body: Data? = nil,
-                      timeout: TimeInterval? = nil, isolation: isolated (any Actor)? = nil) async throws -> HermesHTTPResponse {
-        let response = try await exchange(method, path: path, headers: headers, body: body, timeout: timeout, isolation: isolation)
+                      timeout: TimeInterval? = nil, onSubmit: (@Sendable () -> Void)? = nil,
+                      isolation: isolated (any Actor)? = nil) async throws -> HermesHTTPResponse {
+        let response = try await exchange(method, path: path, headers: headers, body: body,
+                                          timeout: timeout, onSubmit: onSubmit, isolation: isolation)
         if response.statusCode == 404,
            (try? JSONDecoder().decode(ErrorEnvelope.self, from: response.body))?.error.code == "run_not_found" {
             throw HermesClientError.runNotFound
@@ -180,10 +207,12 @@ actor HermesRunClient {
     /// 認証付きの 1 往復。401 だけはここで専用のエラーにし、他の status の判定は呼び出し側に任せる。
     private func exchange(_ method: String, path: String, headers: [String: String] = [:], body: Data? = nil,
                           query: [URLQueryItem] = [], timeout: TimeInterval? = nil,
+                          onSubmit: (@Sendable () -> Void)? = nil,
                           isolation: isolated (any Actor)? = nil) async throws -> HermesHTTPResponse {
         try Task.checkCancellation()
         let request = authorizedRequest(method, path: path, headers: headers, body: body, query: query,
                                         timeout: min(timeout ?? requestTimeout, requestTimeout))
+        onSubmit?()
         let response = try await transport.send(request)
         if response.statusCode == 401 { throw HermesClientError.unauthorized }
         return response

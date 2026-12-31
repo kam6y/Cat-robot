@@ -90,14 +90,14 @@ final class ReplyTraceTests: XCTestCase {
         trace.mark(.firstCaption)
         trace.mark(.synthesisFinished, outcome: .success)
         trace.mark(.synthesisFinished, outcome: .success)
-        trace.mark(.preparationStarted)
+        trace.mark(.toolStarted)
         XCTAssertEqual(sink.events.map(\.point), [.synthesisStarted, .finished, .synthesisFinished])
     }
     func testRepeatedIntervalsAndAllOutcomesHaveOneTerminal() throws {
         for outcome in [ReplyTraceOutcome.noResponse, .generationFailure, .speechFailure, .success] {
             let sink = RecordingReplyTraceSink()
             let trace = ReplyTrace(sink: sink, now: { 0 })
-            for _ in 0..<2 { trace.mark(.preparationStarted); trace.mark(.preparationFinished, outcome: .success) }
+            for _ in 0..<2 { trace.mark(.synthesisStarted); trace.mark(.synthesisFinished, outcome: .success) }
             trace.finish(outcome)
             trace.finish(.cancelled)
             XCTAssertEqual(sink.events.count, 5)

@@ -6,10 +6,7 @@ import Observation
 final class FaceExpressionCoordinator: FaceExpressionControlling {
     private struct Turn {
         let id: MotionTurnID
-        var pending: FaceExpressionRequest?
-        var generationFinished = false
-        var speechStarted = false
-        var speechFinished = false
+        var acceptsRequests = true
     }
 
     private(set) var heldExpression: FaceExpression?
@@ -31,36 +28,24 @@ final class FaceExpressionCoordinator: FaceExpressionControlling {
 
     func reserve(_ request: FaceExpressionRequest, for id: MotionTurnID) -> FaceExpressionReservationResult {
         guard visible else { return .unavailable }
-        guard let current = turn, current.id == id,
-              !current.generationFinished, !current.speechFinished else { return .invalidated }
-        if current.speechStarted || request.startsBeforeSpeech {
-            turn?.pending = nil
-            show(request)
-        } else {
-            turn?.pending = request
-        }
+        guard let current = turn, current.id == id, current.acceptsRequests else { return .invalidated }
+        show(request)
         return .reserved
     }
 
-    func speechStarted(_ id: MotionTurnID) {
-        guard let current = turn, current.id == id,
-              !current.speechStarted, !current.speechFinished else { return }
-        turn?.speechStarted = true
-        turn?.pending = nil
-        if let request = current.pending { show(request) }
-    }
+    /// The expression is already visible; speech neither replays nor extends it.
+    func speechStarted(_ id: MotionTurnID) {}
 
     func speechFinished(_ id: MotionTurnID) {
         guard turn?.id == id else { return }
-        turn?.speechFinished = true
-        turn?.pending = nil
+        turn?.acceptsRequests = false
         // An already visible expression keeps its original deadline.
     }
 
     func generationFinished(_ id: MotionTurnID, outcome: MotionGenerationOutcome) {
         guard turn?.id == id else { return }
         switch outcome {
-        case .success: turn?.generationFinished = true
+        case .success: turn?.acceptsRequests = false
         case .failed: reset()
         }
     }

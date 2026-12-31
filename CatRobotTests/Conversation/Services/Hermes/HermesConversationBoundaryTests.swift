@@ -333,6 +333,100 @@ final class HermesConversationBoundaryTests: XCTestCase {
         }
     }
 
+    private static func oldHistory(tip: String = "catrobot-old") -> FakeHermesServer.Reply {
+        .json(200, #"{"session_id":"\#(tip)","data":[{"role":"user","content":"old"},{"role":"assistant","content":"old"}]}"#)
+    }
+
+    /// 新しい会話を始めている途中に来た準備は、前の会話を読まず、新しい会話ができるのを待つ。
+    func testPreparationDuringAResetWaitsForTheNewConversation() async throws {
+        for previous in [ConversationMemoryState.ready, .unprepared, .restoreFailed] {
+            let held = HeldConnection(connection)
+            let records = InMemoryHermesSessionRecordStore(HermesSessionRecord(origin: connection.origin,
+                                                                             sessionID: "catrobot-old", hasTurns: true))
+            let server = FakeHermesServer(runs: [hermesAccepted("next")],
+                                          polls: ["next": [hermesRun("next", "completed", output: "やあ")]])
+            let service = HermesConversationService(connection: { await held.next() }, transport: server, records: records,
+                                                    clock: SteppingHermesClock(), makeSessionID: { "catrobot-new" })
+            if previous != .unprepared {
+                await server.enqueueHistory(previous == .ready ? Self.oldHistory()
+                    : .json(404, #"{"error":{"code":"session_not_found"}}"#))
+                try? await service.prepareMemory()
+            }
+            let before = await service.memoryState()
+            XCTAssertEqual(before, previous)
+            let earlier = await server.requests.count
+            await server.enqueueHistory(Self.oldHistory(tip: "catrobot-old-tip"))
+
+            await held.holdNext()
+            let reset = Task { await service.reset() }
+            await held.gate.waitUntilEntered()
+            let preparation = Task { () -> [String] in
+                try await service.prepareMemory()
+                return []
+            }
+            let readOld = await raceEventually { await server.requests.count > earlier }
+            XCTAssertFalse(readOld, "\(previous): the conversation being left must not be read")
+            let shown = try await service.transcript()
+            XCTAssertTrue(shown.isEmpty, "never show the previous conversation once reset has started")
+            let reads = await server.requests.count
+            XCTAssertEqual(reads, earlier)
+            await held.gate.open()
+            await reset.value
+            do { _ = try await boundedValue(of: preparation) } catch { XCTFail("\(previous): \(error)") }
+
+            let after = await service.memoryState()
+            XCTAssertEqual(after, .ready)
+            let record = await records.record
+            XCTAssertEqual(record?.sessionID, "catrobot-new")
+            XCTAssertEqual(record?.hasTurns, false)
+            let answer = try await probeCollect(try await service.streamReply(to: "はじめまして"))
+            XCTAssertEqual(answer, ["やあ"])
+            let posts = await server.runPosts
+            XCTAssertEqual(posts.compactMap { $0.jsonBody?["session_id"] }, ["catrobot-new"])
+        }
+    }
+
+    /// 後から始めた「新しい会話」が、先に始めて止まっているものの待ちを引き継ぐ。遅れて戻った方は何も変えない。
+    func testANewerResetReleasesPreparationsHeldByAnEarlierOne() async throws {
+        let held = HeldConnection(connection)
+        let sessions = ProbeSequenced(["catrobot-second", "catrobot-late"])
+        let records = InMemoryHermesSessionRecordStore(HermesSessionRecord(origin: connection.origin,
+                                                                         sessionID: "catrobot-old", hasTurns: true))
+        let server = FakeHermesServer(runs: [hermesAccepted("next")],
+                                      polls: ["next": [hermesRun("next", "completed", output: "やあ")]],
+                                      history: [Self.oldHistory(tip: "catrobot-old-tip")])
+        let service = HermesConversationService(connection: { await held.next() }, transport: server, records: records,
+                                                clock: SteppingHermesClock(), makeSessionID: { sessions.next() })
+        await held.holdNext()
+        let stalled = Task { await service.reset() }
+        await held.gate.waitUntilEntered()
+        let old = try await service.transcript()
+        XCTAssertTrue(old.isEmpty)
+        let calls = await held.calls
+        let preparation = Task { () -> [String] in
+            try await service.prepareMemory()
+            return []
+        }
+        let asked = await raceEventually { await held.calls > calls }
+        XCTAssertTrue(asked)
+
+        await service.reset()
+        _ = try await boundedValue(of: preparation)
+        await held.gate.open()
+        await stalled.value
+
+        let state = await service.memoryState()
+        XCTAssertEqual(state, .ready)
+        let record = await records.record
+        XCTAssertEqual(record?.sessionID, "catrobot-second")
+        let answer = try await probeCollect(try await service.streamReply(to: "はじめまして"))
+        XCTAssertEqual(answer, ["やあ"])
+        let posts = await server.runPosts
+        XCTAssertEqual(posts.compactMap { $0.jsonBody?["session_id"] }, ["catrobot-second"])
+        let reads = await server.requests.filter { $0.method == "GET" && $0.url.path.hasSuffix("/messages") }
+        XCTAssertTrue(reads.isEmpty, "neither preparation nor the history screen should read the old session")
+    }
+
     func testTypedNotFoundSettlesAnActiveRunWithoutPollingAgainOrStopping() async throws {
         let records = InMemoryHermesSessionRecordStore()
         let server = FakeHermesServer(runs: [hermesAccepted("lost")],
@@ -403,7 +497,7 @@ final class HermesConversationBoundaryTests: XCTestCase {
 
     func testReplyWaitsForPreparationOfTipAdoptedByTranscript() async throws {
         let current = connection
-        let lookups = RaceConnection(current)
+        let lookups = HeldConnection(current)
         let clock = RaceTurnClock()
         let records = InMemoryHermesSessionRecordStore(HermesSessionRecord(origin: current.origin,
                                                                          sessionID: "catrobot-old", hasTurns: true))
@@ -417,7 +511,7 @@ final class HermesConversationBoundaryTests: XCTestCase {
               {"role":"user","content":"latest"},{"role":"assistant","content":"restored"}]}
             """#))
         ])
-        let service = HermesConversationService(connection: { await lookups.resolve() }, transport: server,
+        let service = HermesConversationService(connection: { await lookups.next() }, transport: server,
                                                 records: records, clock: clock)
         let prepare = Task { try await service.prepareMemory() }
         let oldHeld = await raceEventually { await server.isBlocked("old") }
@@ -426,7 +520,7 @@ final class HermesConversationBoundaryTests: XCTestCase {
         XCTAssertEqual(transcript?.map(\.text), ["settings"])
 
         let reply = Task { try await probeCollect(try await service.streamReply(to: "new input")) }
-        let queued = await raceEventually { await lookups.count == 3 }
+        let queued = await raceEventually { await lookups.calls == 3 }
         XCTAssertTrue(queued)
         await server.release("old")
         let progressed = await raceEventually {
@@ -453,6 +547,38 @@ final class HermesConversationBoundaryTests: XCTestCase {
         XCTAssertEqual(try outcome.get(), ["reply"])
         let after = await server.requests.map { "\($0.method) \($0.url.path)" }
         XCTAssertEqual(after, before + ["POST /v1/runs", "GET /v1/runs/run-new"])
+    }
+
+    func testResetDoesNotTrapCancellationOrOverwriteANewOrigin() async throws {
+        let held = HeldConnection(connection)
+        let records = InMemoryHermesSessionRecordStore(HermesSessionRecord(origin: connection.origin,
+                                                                          sessionID: "old", hasTurns: true))
+        let server = FakeHermesServer()
+        let service = HermesConversationService(connection: { await held.next() }, transport: server, records: records,
+                                                clock: SteppingHermesClock(), makeSessionID: { "replacement" })
+        await held.holdNext()
+        let reset = Task { await service.reset() }
+        await held.gate.waitUntilEntered()
+        let done = RaceReplyResult()
+        let preparation = Task {
+            try? await service.prepareMemory()
+            await done.set(.success([]))
+        }
+        let started = await raceEventually { await held.calls >= 2 }
+        XCTAssertTrue(started)
+        preparation.cancel()
+        let completed = await raceEventually { await done.outcome != nil }
+        XCTAssertTrue(completed, "cancelling preparation should not require reset to finish")
+        let other = HermesConnection(endpoint: URL(string: "https://other.test")!, credential: connection.credential)
+        await held.replace(with: other)
+        try await service.prepareMemory()
+        await held.gate.open()
+        await reset.value
+        await preparation.value
+        let saved = await records.record
+        XCTAssertEqual(saved?.origin, other.origin)
+        let requests = await server.requests
+        XCTAssertTrue(requests.isEmpty)
     }
 
     func testRacedReplyDoesNotSubmitAfterReset() async {
@@ -493,7 +619,7 @@ final class HermesConversationBoundaryTests: XCTestCase {
 
     private func checkTipRaceTermination(_ termination: TipRaceTermination) async {
         let current = connection
-        let lookups = RaceConnection(current)
+        let lookups = HeldConnection(current)
         let clock = RaceTurnClock()
         let records = HeldSubmissionRecordStore(HermesSessionRecord(origin: current.origin,
                                                                     sessionID: "catrobot-old", hasTurns: true),
@@ -508,7 +634,7 @@ final class HermesConversationBoundaryTests: XCTestCase {
             .gated("current", termination == .failure ? .transportFailure : latest),
             .json(200, #"{"session_id":"later-tip","data":[{"role":"user","content":"later"}]}"#)
         ])
-        let service = HermesConversationService(connection: { await lookups.resolve() }, transport: server,
+        let service = HermesConversationService(connection: { await lookups.next() }, transport: server,
                                                 records: records, clock: clock, makeSessionID: { "replacement" })
         let prepare = Task { try await service.prepareMemory() }
         let oldHeld = await raceEventually { await server.isBlocked("old") }
@@ -536,7 +662,7 @@ final class HermesConversationBoundaryTests: XCTestCase {
 
         let sharedPreparation = termination == .cancelledReply ? Task { try await service.prepareMemory() } : nil
         if sharedPreparation != nil {
-            let joined = await raceEventually { await lookups.count == 4 }
+            let joined = await raceEventually { await lookups.calls == 4 }
             XCTAssertTrue(joined)
         }
 
@@ -615,6 +741,20 @@ final class HermesConversationBoundaryTests: XCTestCase {
         let requests = await server.requests.map { "\($0.method) \($0.url.path)" }
         let moved = termination == .movesBeforePost || termination == .movesAgain
         XCTAssertEqual(requests, moved ? before + ["GET /api/sessions/current-tip/messages"] : before)
+        if termination == .movesAgain || termination == .movesBeforePost || termination == .failure {
+            let state = await service.memoryState()
+            let card = ConversationMemoryPresentation(state: state)
+            XCTAssertTrue(card.blocksConversation)
+            XCTAssertTrue(card.message?.contains("再試行") == true)
+            XCTAssertNotEqual(state, .restoreFailed, "the session still exists")
+            let tip = termination == .failure ? "current-tip" : "later-tip"
+            await server.enqueueHistory(.json(200, #"{"session_id":"\#(tip)","data":[]}"#))
+            try? await service.retryMemoryOperation()
+            let recovered = await service.memoryState()
+            XCTAssertEqual(recovered, .ready)
+            let latestRequest = await server.requests.last
+            XCTAssertEqual(latestRequest?.url.path, "/api/sessions/\(tip)/messages")
+        }
         let posts = await server.runPosts
         XCTAssertTrue(posts.isEmpty)
     }
@@ -893,17 +1033,26 @@ private func raceEventually(_ condition: () async -> Bool) async -> Bool {
     return false
 }
 
-private actor RaceConnection {
+/// 接続の読取りを、頼んだ次の 1 回だけ止める。
+private actor HeldConnection {
+    let gate = ConversationTestGate()
     private var connection: HermesConnection
-    private(set) var count = 0
+    func replace(with newValue: HermesConnection) { connection = newValue }
+    private var holds = false
+    private(set) var calls = 0
 
     init(_ connection: HermesConnection) { self.connection = connection }
 
-    func replace(with replacement: HermesConnection) { connection = replacement }
+    func holdNext() { holds = true }
 
-    func resolve() -> HermesConnection {
-        count += 1
-        return connection
+    func next() async -> HermesConnection {
+        calls += 1
+        let requested = connection
+        if holds {
+            holds = false
+            await gate.wait()
+        }
+        return requested
     }
 }
 

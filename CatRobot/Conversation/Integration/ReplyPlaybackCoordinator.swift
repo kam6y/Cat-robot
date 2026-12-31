@@ -1,9 +1,5 @@
 import Foundation
 
-enum ReplyInputContext {
-    @TaskLocal static var isVoice = false
-}
-
 enum ReplyPlaybackUpdate: Sendable {
     case caption(String)
     case speechStarted(ReplySpeechPart, ReplySpeechStartSource)
@@ -19,13 +15,11 @@ final class ReplyPlaybackCoordinator {
     private let reply: any ReplyGenerating
     private let speaker: any SentenceSpeechSpeaking
     private let motion: any ReplyTurnObserving
-    private let prepareFirstSentence: Bool
-    private var active: (id: UUID, task: Task<String, Error>, speechStarted: Bool)?
+    private var active: (id: UUID, task: Task<String, Error>)?
 
     init(reply: any ReplyGenerating, speaker: any SentenceSpeechSpeaking,
-         motion: any ReplyTurnObserving = NoopRobotMotionController(), prepareFirstSentence: Bool = true) {
+         motion: any ReplyTurnObserving = NoopRobotMotionController()) {
         self.reply = reply; self.speaker = speaker; self.motion = motion
-        self.prepareFirstSentence = prepareFirstSentence
     }
 
     func run(prompt: String, trace: ReplyTrace?, isVoice: Bool = false,
@@ -44,14 +38,14 @@ final class ReplyPlaybackCoordinator {
                     throw ConversationServiceError.cancelled
                 }
                 self.motion.beginTurn(motionTurn)
-                let update: @MainActor @Sendable (ReplyPlaybackUpdate) -> Void = { [weak self] update in
-                    if case .speechStarted = update { self?.releaseMotionOnce(id) }
+                let update: @MainActor @Sendable (ReplyPlaybackUpdate) -> Void = { [motion = self.motion] update in
+                    if case .speechStarted = update { motion.speechStarted(motionTurn) }
                     onUpdate(update)
                 }
                 do {
                     let result = try await ReplyTraceContext.$current.withValue(trace) {
                         try await ReplyInputContext.$isVoice.withValue(isVoice) {
-                            try await SentenceReplyPlayback(reply: self.reply, speaker: self.speaker, prepareFirstSentence: self.prepareFirstSentence)
+                            try await SentenceReplyPlayback(reply: self.reply, speaker: self.speaker)
                                 .run(prompt: prompt, trace: trace, onUpdate: update)
                         }
                     }
@@ -65,17 +59,11 @@ final class ReplyPlaybackCoordinator {
                 }
             }
         }
-        active = (id, task, false)
+        active = (id, task)
         defer { if active?.id == id { active = nil } }
         return try await withTaskCancellationHandler {
             try await task.value
         } onCancel: { task.cancel() }
-    }
-
-    private func releaseMotionOnce(_ id: UUID) {
-        guard active?.id == id, active?.speechStarted == false else { return }
-        active?.speechStarted = true
-        motion.speechStarted(MotionTurnID(rawValue: id))
     }
 
     func cancelAndWait() async {

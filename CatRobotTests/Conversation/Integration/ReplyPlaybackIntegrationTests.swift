@@ -96,8 +96,8 @@ final class ReplyPlaybackIntegrationTests: XCTestCase {
             await harness.waitForPhase(.speaking)
             let startsDuringFirst = await harness.recognizer.startCount
             XCTAssertEqual(startsDuringFirst, resumes ? 1 : 0)
-            await harness.reply.yield("こんにちは。元気です。")
-            await harness.waitForState { $0.caption == "こんにちは。元気です。" }
+            await harness.reply.yield("こんにちは。元気です")
+            await harness.waitForState { $0.caption == "こんにちは。元気です" }
             await harness.speaker.complete()
             await harness.waitForState { $0.mouthPose == .closed }
             XCTAssertEqual(harness.viewModel.viewState.phase, .speaking)
@@ -113,7 +113,7 @@ final class ReplyPlaybackIntegrationTests: XCTestCase {
             XCTAssertEqual(startsAfter, resumes ? 2 : 0)
             XCTAssertEqual(harness.viewModel.viewState.phase, resumes ? .listening : .paused)
             let texts = await harness.speaker.texts
-            XCTAssertEqual(texts, ["こんにちは。", "元気です。"])
+            XCTAssertEqual(texts, ["こんにちは。", "元気です"])
             XCTAssertEqual(harness.traces.events.last?.outcome, .success)
             await harness.viewModel.shutdown()
         }

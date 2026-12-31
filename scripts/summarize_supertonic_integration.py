@@ -16,23 +16,32 @@ def validate_run(payload, expected=None):
         validate_latency(payload)
     return payload['records']
 
+# Recordings before 2026-12-31 compare speech with and without a prepared first sentence.
+COMPARISON_MODES = ('baseline', 'prepared')
+STREAMED_MODES = ('streamed',)
+
 def validate_latency(payload):
     configuration = payload.get('latencyConfiguration', {})
     repetitions = configuration.get('repetitions', 0)
     fixtures = configuration.get('fixtures', [])
     if repetitions < 3 or not fixtures or len({f['id'] for f in fixtures}) != len(fixtures):
-        raise ValueError('Latency comparison requires declared fixtures and at least three repetitions')
+        raise ValueError('Latency measurement requires declared fixtures and at least three repetitions')
+    modes = tuple(configuration.get('modes', COMPARISON_MODES))
+    if modes not in (COMPARISON_MODES, STREAMED_MODES):
+        raise ValueError('Unknown latency modes')
+    if modes == COMPARISON_MODES and any(not isinstance(f.get('requiresHit'), bool) for f in fixtures):
+        raise ValueError('Latency comparison requires a preparation contract for each fixture')
     revision = payload.get('sourceRevision')
     if not revision or revision == 'unknown':
         raise ValueError('Latency source revision is unknown')
-    expected = {(f['id'], n, mode) for f in fixtures for n in range(repetitions) for mode in ('baseline', 'prepared')}
-    declared = {f['id']: f['requiresHit'] for f in fixtures}
+    expected = {(f['id'], n, mode) for f in fixtures for n in range(repetitions) for mode in modes}
+    declared = {f['id']: f.get('requiresHit') for f in fixtures}
     seen = set()
     voices = set()
     for row in payload['records']:
         key = (row['fixture'], row['repetition'], row['mode'])
         if key not in expected or key in seen:
-            raise ValueError('Unexpected or duplicate latency pair')
+            raise ValueError('Unexpected or duplicate latency trial')
         seen.add(key)
         voices.add(row.get('voice'))
         if row.get('sourceRevision') != revision or row.get('stage') != 'latency':
@@ -60,7 +69,7 @@ def validate_latency(payload):
         if value['start'] is None or value['total'] is None:
             raise ValueError('Missing latency interval')
     if seen != expected or len(voices) != 1 or None in voices:
-        raise ValueError('Missing latency pairs or mixed voices')
+        raise ValueError('Missing latency trials or mixed voices')
 
 
 def latency_acceptance(rows):
@@ -125,9 +134,9 @@ def summarize(rows):
                            total=distribution([v['total'] for v in values]), footprintBytes=distribution(peaks),
                            cooldownSeconds=sum(r.get('cooldownSeconds', 0) for r in group_rows),
                            hotEnds=sum(r.get('thermalAfter') in ['serious', 'critical'] for r in group_rows))
-    latency = [r for r in rows if r['stage'] == 'latency']
-    if latency:
-        result['latencyAcceptance'] = latency_acceptance(latency)
+    compared = [r for r in rows if r['stage'] == 'latency' and r['mode'] in COMPARISON_MODES]
+    if compared:
+        result['latencyAcceptance'] = latency_acceptance(compared)
     return result
 
 if __name__ == '__main__':

@@ -6,6 +6,16 @@ struct HermesTurnLeg {
     let image: Data?
     let key: UUID
     let instructions: String
+
+    /// Hermes の API server は body を 10 MB までしか受けない。base64 で 4/3 倍になる分と本文の余裕を残す。
+    private static let maximumImageBytes = 6_000_000
+
+    static func followUp(with feedback: HermesDeviceFeedback, key: UUID) -> HermesTurnLeg {
+        let oversized = (feedback.jpeg?.count ?? 0) > Self.maximumImageBytes
+        let message = oversized ? "画像が大きすぎるため送れませんでした。" : (feedback.cameraMessage ?? "画像を取得できませんでした。")
+        return HermesTurnLeg(input: HermesDeviceResult.text(id: key, cameraMessage: message),
+                             image: oversized ? nil : feedback.jpeg, key: key, instructions: HermesConversationInstructions.continuation)
+    }
 }
 
 struct HermesRecordSelection: Sendable {
@@ -96,7 +106,7 @@ final class HermesReplyOperation: @unchecked Sendable {
 
     /// 同じターンの続きの run も受け付ける。前の run がまだ終わっていなくても、どちらも stop の対象に残す。
     func accept(_ id: String) { lock.withLock { if !liveRuns.contains(id) { liveRuns.append(id) } } }
-    func markTerminal(_ id: String) { lock.withLock { liveRuns.removeAll { $0 == id } } }
+    func stopTracking(_ id: String) { lock.withLock { liveRuns.removeAll { $0 == id } } }
     /// まだ終端も stop も見ていない run を全部（それぞれ 1 回だけ）。
     func claimStops() -> [String] {
         lock.withLock {
@@ -104,4 +114,64 @@ final class HermesReplyOperation: @unchecked Sendable {
             return liveRuns
         }
     }
+}
+
+/// 受け付けたターン（`beginTurn`）。operation は active に置いてある。
+struct HermesTurnStart {
+    let prompt: String
+    let operation: HermesReplyOperation
+}
+
+/// 確定した返事。adoptsEarlyPhoto は、早く送った写真の答えを使ったこと。replacesDrafts は、途中まで出した本文を置き換えること。
+struct HermesConfirmedReply {
+    let text: String
+    var adoptsEarlyPhoto = false
+    var replacesDrafts = false
+
+    /// 音量を変えたと確認できるまでは、成功を前提にした返事を読まない。
+    static func speechAfterVolume(_ speech: String, request: VolumeRequest?, result: VolumeResult?,
+                                  isVoice: Bool, allowed: Bool) -> String {
+        guard let request else { return speech }
+        guard isVoice else { return "音量を変えるときは、声で頼んでね。" }
+        guard request != .invalid else { return "音量をどう変えるか、もう一度教えてくれる？" }
+        guard allowed else { return "音量はそのままだよ。もう一度頼んでくれる？" }
+        switch result {
+        case .changed: return speech
+        case .atLimit: return "もうこれ以上は変えられない音量だよ。"
+        case .alreadyNear: return "もうそのくらいの音量だよ。"
+        case .unavailable: return "音量リモコンがまだ使えないみたい。"
+        case .unconfirmed, nil: return "音量が変わったか確認できなかったよ。"
+        }
+    }
+
+    var speechPrefix: String {
+        guard text.count > 2_000 else { return text }
+        let prefix = String(text.prefix(2_000))
+        guard let end = prefix.lastIndex(where: { "。！？!?\n".contains($0) }) else { return prefix }
+        return String(prefix[...end])
+    }
+}
+
+/// 1 ターンの返事の出口。provisional は確定前の本文（区切りの番号と累積。nil なら出さない）、confirmed は確定した返事。
+struct HermesReplySink: Sendable {
+    let provisional: (@Sendable (Int, String) -> Void)?
+    let confirmed: @Sendable (String, Bool) -> Void
+    let finish: @Sendable (Error?) -> Void
+}
+
+/// 別の Task で送る要求について、送り出すのと取り消されるののどちらが先かを 1 回だけ決める。
+final class HermesSendGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sent: Bool?
+
+    /// 送り出してよければ true（もう取り消されない）。
+    func commit() -> Bool {
+        lock.withLock {
+            if sent == nil { sent = true }
+            return sent == true
+        }
+    }
+
+    /// まだ送り出していなければ、もう送らない。
+    func close() { lock.withLock { if sent == nil { sent = false } } }
 }

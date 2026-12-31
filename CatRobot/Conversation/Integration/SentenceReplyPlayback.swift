@@ -2,14 +2,11 @@ import Foundation
 
 @MainActor
 final class SentenceReplyPlayback {
-    static let preparationStableDelay: Duration = .milliseconds(75)
     private struct Failure: Error { let error: Error; let outcome: ReplyTraceOutcome }
     private let reply: any ReplyGenerating
     private let speaker: any SentenceSpeechSpeaking
-    private let prepareFirstSentence: Bool
-    init(reply: any ReplyGenerating, speaker: any SentenceSpeechSpeaking, prepareFirstSentence: Bool = true) {
+    init(reply: any ReplyGenerating, speaker: any SentenceSpeechSpeaking) {
         self.reply = reply; self.speaker = speaker
-        self.prepareFirstSentence = prepareFirstSentence
     }
     func run(prompt: String, trace: ReplyTrace?, onUpdate: @escaping @MainActor @Sendable (ReplyPlaybackUpdate) -> Void) async throws -> String {
         let channel = SpeechSentenceChannel()
@@ -60,6 +57,7 @@ final class SentenceReplyPlayback {
                 trace?.finish(.cancelled); throw ConversationServiceError.cancelled
             }
             trace?.finish(failure?.outcome ?? .generationFailure)
+            if let memoryError = underlying as? ConversationMemoryError { throw memoryError }
             if let serviceError = underlying as? ConversationServiceError { throw serviceError }
             throw failure?.outcome == .speechFailure ? ConversationServiceError.speechSynthesisFailed : .modelGenerationFailed
         }
@@ -99,70 +97,27 @@ final class SentenceReplyPlayback {
         onUpdate(.caption(text))
         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { trace?.mark(.firstCaption) }
     }
-    /// Confirmed snapshots keep the stable-prefix rules. Once a provisional draft arrives, its complete sentences are spoken
-    /// early and the confirmed reply is reconciled after the stream ends (only the sentences not already heard).
+    /// Complete sentences of provisional drafts are spoken as they arrive. The confirmed reply is spoken after the stream ends,
+    /// skipping the leading sentences already heard.
     private func enqueue(_ snapshots: AsyncThrowingStream<ReplyDraft, Error>, _ channel: SpeechSentenceChannel, _ trace: ReplyTrace?) async throws {
-        var buffer = ReplySentenceStreamBuffer()
-        var final = ""
-        var pending: Task<Void, Never>?
-        var candidateKey: String?
         var early = ProvisionalReplySpeech()
-        var heardDraft = false
+        var final = ""
         var replacingDrafts = false
-        do {
-            for try await draft in snapshots {
-                try Task.checkCancellation()
-                let snapshot: String
-                switch draft {
-                case .provisional(let segment, let text):
-                    heardDraft = true
-                    try await commit(early.receive(segment: segment, text: text), to: channel, trace: trace, provisional: true)
-                    continue
-                case .confirmed(let text), .replacement(let text):
-                    if case .replacement = draft { replacingDrafts = true }
-                    final = text
-                    guard !heardDraft else { continue }
-                    snapshot = text
-                }
-                if reply.supportsStableReplyPrefix {
-                    let sentences = try buffer.receive(snapshot)
-                    if buffer.preparationCandidate != nil {
-                        trace?.mark(.firstCandidate, part: .first, sentenceOrdinal: 0)
-                    }
-                    let candidate = prepareFirstSentence ? buffer.preparationCandidate : nil
-                    let key = candidate?.original.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if key != candidateKey {
-                        pending?.cancel()
-                        await pending?.value
-                        pending = nil
-                        candidateKey = key
-                        if let candidate {
-                            pending = Task {
-                                do {
-                                    try await Task.sleep(for: Self.preparationStableDelay)
-                                    try Task.checkCancellation()
-                                    await channel.offerPreparation(candidate)
-                                } catch {}
-                            }
-                        }
-                    }
-                    try await commit(sentences, to: channel, trace: trace)
-                }
-            }
-            pending?.cancel()
-            await pending?.value
+        for try await draft in snapshots {
             try Task.checkCancellation()
-            if heardDraft {
-                try await commit(early.reconcile(final, replacingDrafts: replacingDrafts), to: channel, trace: trace)
-            } else {
-                try await commit(buffer.receive(final, final: true), to: channel, trace: trace)
+            switch draft {
+            case .provisional(let segment, let text):
+                try await commit(early.receive(segment: segment, text: text), to: channel, trace: trace, provisional: true)
+            case .confirmed(let text):
+                final = text
+            case .replacement(let text):
+                final = text
+                replacingDrafts = true
             }
-            await channel.finish()
-        } catch {
-            pending?.cancel()
-            await pending?.value
-            throw error
         }
+        try Task.checkCancellation()
+        try await commit(early.reconcile(final, replacingDrafts: replacingDrafts), to: channel, trace: trace)
+        await channel.finish()
     }
     private func commit(_ sentences: [SpeechSentence], to channel: SpeechSentenceChannel,
                         trace: ReplyTrace?, provisional: Bool = false) async throws {

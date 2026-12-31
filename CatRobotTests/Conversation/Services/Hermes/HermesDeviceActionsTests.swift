@@ -140,7 +140,7 @@ final class HermesDeviceActionsTests: XCTestCase {
         XCTAssertEqual(motion.reservations.map(\.turn), [turn])
         // Hermes の動作は読み上げを待たずに始める（利用者の決定、2026-11-27）。
         XCTAssertEqual(motion.reservations.first?.request,
-                       .init(gesture: .nod, intensity: .small, repeats: 2, startsBeforeSpeech: true))
+                       .init(gesture: .nod, intensity: .small, repeats: 2))
         XCTAssertEqual(face.sut.heldExpression, .happy)
         face.sut.speechStarted(turn)
         XCTAssertEqual(face.sut.heldExpression, .happy)

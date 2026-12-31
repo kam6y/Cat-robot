@@ -2,7 +2,6 @@ import XCTest
 @testable import CatRobot
 
 actor FaceReservingReply: ReplyGenerating {
-    nonisolated let supportsStableReplyPrefix = true
     let base: ControlledReply
     let expressions: any FaceExpressionControlling
     let motion: any RobotMotionControlling
@@ -15,13 +14,20 @@ actor FaceReservingReply: ReplyGenerating {
     }
     func reset() async { await base.reset() }
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
+        await reserve()
+        return try await base.streamReply(to: utterance)
+    }
+    func streamReplyDrafts(to utterance: String) async throws -> AsyncThrowingStream<ReplyDraft, Error>? {
+        await reserve()
+        return try await base.streamReplyDrafts(to: utterance)
+    }
+    private func reserve() async {
         let turn = MotionTurnContext.current
         scopes.append(turn)
         if let turn {
             _ = await expressions.reserve(.init(expression: .happy, holdSeconds: holdSeconds), for: turn)
             _ = await motion.reserve(.init(gesture: .nod, intensity: .small, repeats: 1), for: turn)
         }
-        return try await base.streamReply(to: utterance)
     }
 }
 
@@ -53,18 +59,16 @@ final class FaceExpressionIntegrationTests: XCTestCase {
             if voice { run = await playback.beginVoiceTurn() }
             else { run = Task { await playback.viewModel.submitTypedText("質問") } }
             await base.waitUntilRequested()
-            await h.clock.advance(by: 20)
-            XCTAssertNil(h.sut.heldExpression)
+            XCTAssertEqual(h.sut.heldExpression, .happy, "The expression does not wait for speech")
+            await h.clock.advance(by: 2)
             let scopes = await reserving.scopes
             XCTAssertEqual(scopes.compactMap { $0 }, motion.begins)
             XCTAssertEqual(motion.reservations.map(\.turn), motion.begins)
             await base.yield("最初。続き")
             await playback.speaker.waitUntilCallCount(1)
-            XCTAssertNil(h.sut.heldExpression)
             await playback.speaker.emit(.started)
             await playback.waitForPhase(.speaking)
-            XCTAssertEqual(h.sut.heldExpression, .happy)
-            await h.clock.advance(by: 7.99)
+            await h.clock.advance(by: 5.99)
             XCTAssertEqual(h.sut.heldExpression, .happy)
             await playback.speaker.complete()
             await playback.waitForState { $0.mouthPose == .closed }
@@ -100,8 +104,7 @@ final class FaceExpressionIntegrationTests: XCTestCase {
             if voice { run = await playback.beginVoiceTurn() }
             else { run = Task { await playback.viewModel.submitTypedText("三文で答えて") } }
             await base.waitUntilRequested()
-            await h.clock.advance(by: 20)
-            XCTAssertNil(h.sut.heldExpression)
+            XCTAssertEqual(h.sut.heldExpression, .happy)
             XCTAssertEqual(playback.viewModel.viewState.mouthPose, .closed)
             let captions = ["一文目。二", "一文目。二文目。三", "一文目。二文目。三文目。"]
             let poses: [MouthPose] = [.wide, .medium, .small]

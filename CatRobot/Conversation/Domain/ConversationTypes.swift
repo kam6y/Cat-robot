@@ -81,3 +81,11 @@ enum AudioSessionEvent: Equatable, Sendable {
     case routeChanged
     case outputVolumeChanged
 }
+
+enum ConversationInput {
+    static func validate(_ trimmedText: String) throws {
+        guard !trimmedText.isEmpty, trimmedText.count <= 4_000 else {
+            throw ConversationServiceError.inputTooLong
+        }
+    }
+}

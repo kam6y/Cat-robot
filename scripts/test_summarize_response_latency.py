@@ -33,6 +33,42 @@ class ResponseLatencySummaryTests(unittest.TestCase):
         return {"runID": "run-a", "sourceRevision": "rev-a", "stage": "latency",
                 "latencyConfiguration": {"repetitions": 3, "fixtures": fixtures}, "records": records}
 
+    def streamed_payload(self):
+        payload = self.payload()
+        configuration = payload["latencyConfiguration"]
+        configuration["modes"] = ["streamed"]
+        configuration["fixtures"] = [{"id": f["id"]} for f in configuration["fixtures"]]
+        payload["records"] = [r for r in payload["records"] if r["mode"] == "baseline"]
+        for row in payload["records"]:
+            row["mode"] = "streamed"
+            del row["requiresPreparationHit"]
+        return payload
+
+    def test_reports_streamed_speech_without_a_comparison(self):
+        result = summarize(validate_run(self.streamed_payload(), "run-a"))
+        self.assertNotIn("latencyAcceptance", result)
+        self.assertEqual(result["latency/streamed"]["successfulTrials"], 9)
+        self.assertAlmostEqual(result["latency/streamed"]["start"]["median"], 0.6)
+
+    def test_rejects_missing_streamed_trial(self):
+        payload = self.streamed_payload(); payload["records"].pop()
+        with self.assertRaises(ValueError): validate_run(payload)
+
+    def test_rejects_unknown_partial_repeated_or_mixed_modes(self):
+        for modes in (["other"], ["baseline"], ["prepared"], ["streamed", "streamed"], [],
+                      ["baseline", "prepared", "streamed"]):
+            for payload in (self.payload(), self.streamed_payload()):
+                payload["latencyConfiguration"]["modes"] = modes
+                payload["records"] = [r for r in payload["records"] if r["mode"] in modes]
+                with self.subTest(modes=modes), self.assertRaisesRegex(ValueError, "Unknown latency modes"):
+                    validate_run(payload)
+
+    def test_comparison_still_requires_its_preparation_contract(self):
+        payload = self.payload()
+        for fixture in payload["latencyConfiguration"]["fixtures"]: del fixture["requiresHit"]
+        for row in payload["records"]: del row["requiresPreparationHit"]
+        with self.assertRaises(ValueError): validate_run(payload)
+
     def test_reports_paired_improvement_and_passed_guard(self):
         result = summarize(validate_run(self.payload(), "run-a"))
         self.assertIn("latencyAcceptance", result)

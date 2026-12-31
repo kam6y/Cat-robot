@@ -3,6 +3,40 @@ import XCTest
 
 @MainActor
 final class ConversationRecoveryTests: XCTestCase {
+    func testTypedDraftSurvivesLocalFailureWithoutSubmission() async {
+        let long = String(repeating: "あ", count: 4_001)
+        for h in [ConversationHarness(modelAvailabilityResult: .hermesNotConfigured),
+                  ConversationHarness(memory: FakeConversationMemoryManager(state: .restoreFailed)),
+                  ConversationHarness(speakerPrepareError: .speechSynthesisFailed),
+                  ConversationHarness(audioActivateError: .audioSessionFailed)] {
+            h.sut.updateTypedText("失いたくない質問")
+            await h.sut.submitTypedText("失いたくない質問")
+            XCTAssertEqual(h.sut.viewState.typedText, "失いたくない質問")
+            let prompts = await h.reply.prompts
+            XCTAssertTrue(prompts.isEmpty)
+            await h.sut.shutdown()
+        }
+        let h = ConversationHarness()
+        h.sut.updateTypedText(long)
+        await h.sut.submitTypedText(long)
+        XCTAssertEqual(h.sut.viewState.typedText.count, 4_001)
+        XCTAssertEqual(h.sut.viewState.phase, .failed(.inputTooLong))
+        let prompts = await h.reply.prompts
+        XCTAssertTrue(prompts.isEmpty)
+        await h.sut.shutdown()
+    }
+
+    func testSuccessfulSendClearsOriginalUntrimmedDraft() async {
+        let h = ConversationHarness()
+        h.sut.updateTypedText("  質問  ")
+        await h.sut.submitTypedText("  質問  ")
+        XCTAssertEqual(h.sut.viewState.typedText, "")
+        let prompts = await h.reply.prompts
+        XCTAssertEqual(prompts, ["質問"])
+        await h.sut.shutdown()
+    }
+
+
     func testOperationOwnershipRejectsAnOlderCompletionAfterReplacement() {
         var ownership = ConversationOperationOwnership()
         let first = ownership.begin()

@@ -164,6 +164,147 @@ final class HermesConversationServiceTests: XCTestCase {
                                                              hasTurns: true, unsettledRunIDs: unsettled))
     }
 
+    func testPersistentPollOutageReturnsBeforeTheTurnDeadlineAndKeepsTheReceipt() async throws {
+        let clock = SteppingHermesClock()
+        let records = InMemoryHermesSessionRecordStore()
+        let server = FakeHermesServer(runs: [hermesAccepted("offline")], polls: ["offline": [.transportFailure]])
+        let service = makeService(server, records: records, deadline: .seconds(90), clock: clock)
+        let start = await clock.now()
+        let error = await failure(of: try await service.streamReply(to: "まだいる？"))
+        let elapsed = await clock.now().timeIntervalSince(start)
+        XCTAssertEqual(error as? ConversationServiceError, .modelUnreachable)
+        XCTAssertLessThan(elapsed, 30)
+        let saved = await records.record
+        XCTAssertEqual(saved?.unsettledRunIDs, ["offline"])
+        let posts = await server.runPosts
+        XCTAssertEqual(posts.count, 1)
+        let stopped = await pollUntil { await !server.stops.isEmpty }
+        XCTAssertFalse(stopped, "a network failure is not a request to cancel an accepted run")
+    }
+
+    func testHealthyPollsResetTheOfflineBudgetWithoutShorteningSlowReplies() async throws {
+        let failures = Array(repeating: FakeHermesServer.Reply.transportFailure, count: 12)
+        let running = hermesRun("slow", "running")
+        let script = failures + [running] + failures + [running, hermesRun("slow", "completed", output: "お待たせ")]
+        let server = FakeHermesServer(runs: [hermesAccepted("slow")], polls: ["slow": script])
+        let service = makeService(server, deadline: .seconds(90))
+        let result = try await collectReplies(try await service.streamReply(to: "詳しく"))
+        XCTAssertEqual(result, ["お待たせ"])
+    }
+
+    func testStreamedWordsButNotKeepaliveResetTheOfflineBudget() async throws {
+        for words in [true, false] {
+            let failures = Array(repeating: FakeHermesServer.Reply.transportFailure, count: 10)
+            let script = failures + [.gated("middle", .transportFailure)] + failures
+                + [hermesRun("slow", "completed", output: "お待たせ")]
+            let line = words ? hermesDeltaLine("お待たせ", run: "slow") : ": keepalive"
+            let server = FakeHermesServer(runs: [hermesAccepted("slow")], polls: ["slow": script],
+                                          events: ["slow": .gatedLine("progress", line)])
+            let service = makeService(server, deadline: .seconds(90))
+            let stream = try await service.streamReply(to: "詳しく")
+            await server.waitUntilBlocked("middle")
+            await server.release("progress")
+            await server.waitForClosedEventStreams(1)
+            await server.release("middle")
+            let observed = await server.closedEventStreams
+            XCTAssertEqual(observed, 1)
+            do {
+                let answer = try await collectReplies(stream)
+                XCTAssertTrue(words, "keepalive does not indicate progress")
+                XCTAssertEqual(answer, ["お待たせ"])
+            } catch {
+                XCTAssertEqual(error as? ConversationServiceError, .modelUnreachable)
+                XCTAssertFalse(words, "words must extend the poll budget")
+            }
+        }
+    }
+
+    func testOfflineSubmissionStaysUncertainWithoutChangingTheIdempotencyKey() async throws {
+        let records = InMemoryHermesSessionRecordStore()
+        let server = FakeHermesServer()
+        let service = makeService(server, records: records, deadline: .seconds(90))
+        let error = await failure(of: try await service.streamReply(to: "まだ？"))
+        XCTAssertEqual(error as? ConversationServiceError, .modelUnreachable)
+        let saved = await records.record
+        XCTAssertEqual(saved?.hasUncertainSubmission, true)
+        let posts = await server.runPosts
+        XCTAssertLessThan(posts.count, 30)
+        XCTAssertEqual(Set(posts.compactMap { $0.headers["Idempotency-Key"] }).count, 1)
+    }
+
+    private static let interrupted = FakeHermesServer.Reply.json(200,
+        #"{"run_id":"run-1","status":"unknown","session_id":"catrobot-s1","admission_id":"a1","execution_generation":3}"#)
+
+    func testRecoveryRechecksAccountAndConversationBeforeSendingEvenAfterASlowRead() async throws {
+        for reset in [false, true] {
+            let box = ConnectionBox(connection)
+            let server = FakeHermesServer(runs: [hermesAccepted("run-1")],
+                polls: ["run-1": [Self.interrupted, .gated("check", Self.interrupted)]])
+            let service = makeService(server, provider: { box.get() })
+            _ = await failure(of: try await service.streamReply(to: "ねえ"))
+            guard case .interrupted(let id?) = await service.memoryState() else { return XCTFail("no confirmation") }
+            let task = Task { try await service.resolveInterruptedRun(id) }
+            let held = await pollUntil { await server.isBlocked("check") }
+            XCTAssertTrue(held)
+            if reset {
+                await service.reset()
+            } else {
+                box.set(HermesConnection(endpoint: connection.endpoint, credential: HermesCredential(apiKey: "new-key")))
+            }
+            await server.release("check")
+            _ = await task.result
+            let requests = await server.requests
+            XCTAssertEqual(requests.map(\.method), ["POST", "GET", "GET"])
+            let state = await service.memoryState()
+            XCTAssertEqual(state, reset ? .ready : .interrupted(resolutionID: nil))
+        }
+    }
+
+    func testACompactedConversationStillOwnsItsUnknownReceiptAfterRelaunch() async throws {
+        let records = InMemoryHermesSessionRecordStore()
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1")], polls: ["run-1": [Self.interrupted]],
+                                     history: [.json(200, #"{"session_id":"new-tip","data":[]}"#)])
+        let service = makeService(server, records: records)
+        _ = await failure(of: try await service.streamReply(to: "最初"))
+        let reopened = makeService(server, records: records)
+        try await reopened.prepareMemory()
+        let error = await failure(of: try await reopened.streamReply(to: "続き"))
+        XCTAssertEqual(error as? ConversationMemoryError, .unavailable)
+        let saved = await records.record
+        XCTAssertEqual(saved?.sessionID, "new-tip")
+        let posts = await server.runPosts
+        XCTAssertEqual(posts.count, 1)
+    }
+
+    @MainActor
+    func testPhotoRefusalCannotRestoreAnAlreadySubmittedQuestion() async {
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮影できたよ", jpeg: Self.jpeg))
+        let server = FakeHermesServer(runs: [hermesAccepted("run-1"), .json(401, "{}")],
+                                      polls: ["run-1": [hermesRun("run-1", "completed", output: Self.lookAndSmile)]])
+        let service = makeService(server, device: device)
+        let h = ConversationHarness(replyOverride: service, memory: service)
+        h.sut.updateTypedText("見て")
+        await h.sut.submitTypedText("見て")
+        let posts = await server.runPosts
+        XCTAssertEqual(posts.count, 2)
+        XCTAssertEqual(h.sut.viewState.typedText, "")
+        await h.sut.shutdown()
+    }
+
+    func testUnknownFirstRunStopsOnlyItsOutstandingPhoto() async throws {
+        let device = DeviceActionRecorder(HermesDeviceFeedback(cameraMessage: "撮影できたよ", jpeg: Self.jpeg))
+        let (server, service) = earlyPhotoTurn(first: Self.interrupted,
+                                               second: .cooperativelyGated("second-poll"), device: device)
+        let stream = try await service.streamReply(to: "見て")
+        await server.waitUntilBlocked("first-final")
+        await server.waitUntilBlocked("second-poll")
+        await server.release("first-final")
+        let error = await failure(of: stream)
+        XCTAssertEqual(error as? ConversationMemoryError, .unavailable)
+        let stopped = await pollUntil { await Self.stopPaths(server) == ["/v1/runs/run-2/stop"] }
+        XCTAssertTrue(stopped)
+    }
+
     private func failure(of stream: AsyncThrowingStream<String, Error>) async -> Error? {
         do { _ = try await collectReplies(stream); return nil } catch { return error }
     }
@@ -313,7 +454,6 @@ final class HermesConversationServiceTests: XCTestCase {
                                       polls: ["run-1": [hermesRun("run-1", "running", output: "途中"),
                                                         hermesRun("run-1", "completed", output: "にゃん、元気だよ")]])
         let service = makeService(server)
-        XCTAssertFalse(service.supportsStableReplyPrefix, "interim text must never reach speech")
         let outputs = try await collectReplies(try await service.streamReply(to: "  元気？ "))
         XCTAssertEqual(outputs, ["にゃん、元気だよ"])
         let posts = await server.runPosts

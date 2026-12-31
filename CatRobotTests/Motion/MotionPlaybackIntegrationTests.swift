@@ -2,17 +2,23 @@ import XCTest
 @testable import CatRobot
 
 actor ReservingMotionReply: ReplyGenerating {
-    nonisolated let supportsStableReplyPrefix = true
     let base: ControlledReply
     let motion: any RobotMotionControlling
     private(set) var scopes: [MotionTurnID?] = []
     init(base: ControlledReply, motion: any RobotMotionControlling) { self.base = base; self.motion = motion }
     func reset() async { await base.reset() }
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
+        await reserve()
+        return try await base.streamReply(to: utterance)
+    }
+    func streamReplyDrafts(to utterance: String) async throws -> AsyncThrowingStream<ReplyDraft, Error>? {
+        await reserve()
+        return try await base.streamReplyDrafts(to: utterance)
+    }
+    private func reserve() async {
         let turn = MotionTurnContext.current
         scopes.append(turn)
         if let turn { _ = await motion.reserve(.init(gesture: .nod, intensity: .large, repeats: 1), for: turn) }
-        return try await base.streamReply(to: utterance)
     }
 }
 
@@ -34,7 +40,7 @@ actor ReservingFailingMotionReply: ReplyGenerating {
 
 @MainActor
 final class MotionPlaybackIntegrationTests: XCTestCase {
-    func testVoiceAndTypedReservedGesturesWaitForFirstSpeechAndFinishCurrentCycleAfterAudioEnds() async {
+    func testVoiceAndTypedGesturesStartBeforeSpeechAndFinishCurrentCycleAfterAudioEnds() async {
         for voice in [false, true] {
             let h = MotionHarness()
             let base = ControlledReply()
@@ -49,13 +55,10 @@ final class MotionPlaybackIntegrationTests: XCTestCase {
             await h.drain()
             if voice { XCTAssertTrue(h.sentCommands.contains { if case .move = $0 { true } else { false } }) }
             XCTAssertEqual(scopes.compactMap { $0 }.count, 1)
-            XCTAssertTrue(h.gestureCommands.isEmpty)
-            if !voice { XCTAssertTrue(h.sentCommands.isEmpty) }
+            XCTAssertEqual(h.gestureCommands.count, 1, "The gesture does not wait for speech")
             await base.yield("一文です。")
             await base.finish()
             await playback.speaker.waitUntilCallCount(1)
-            XCTAssertTrue(h.gestureCommands.isEmpty)
-            if !voice { XCTAssertTrue(h.sentCommands.isEmpty) }
             await playback.speaker.emit(.willSpeak(range: 0..<1))
             await playback.speaker.emit(.started)
             await playback.speaker.emit(.started)
@@ -75,7 +78,7 @@ final class MotionPlaybackIntegrationTests: XCTestCase {
         }
     }
 
-    func testSentencePrefetchReleasesOnlyOnceAcrossThreeSentences() async throws {
+    func testGestureStartsOnlyOnceAcrossThreeSentences() async throws {
         let h = MotionHarness()
         let base = ControlledReply()
         let source = ReservingMotionReply(base: base, motion: h.motion)
@@ -102,7 +105,7 @@ final class MotionPlaybackIntegrationTests: XCTestCase {
         await h.completeCycle(after: 1.52)
     }
 
-    func testFailureGuidanceCannotReleaseFailedPrimaryReservations() async throws {
+    func testFailureGuidanceDoesNotRestartTheFailedRepliesMotion() async throws {
         let h = MotionHarness()
         let client = ReservingFailingMotionReply(motion: h.motion)
         let speaker = ControlledSpeaker()
@@ -118,14 +121,17 @@ final class MotionPlaybackIntegrationTests: XCTestCase {
         let texts = await speaker.texts
         XCTAssertTrue(observed)
         XCTAssertEqual(texts, [ConversationFailureGuidance.unreachable])
-        XCTAssertTrue(h.sentCommands.isEmpty, "Guidance must not release a motion reservation")
+        await h.drain()
+        XCTAssertEqual(h.sentCommands.last, .stop, "The failed reply stops its own gesture before guidance")
+        let stopped = h.sentCommands
         await speaker.complete()
         await turn.value
         let reserved = await client.reservation
         let reservations = await client.reservationCount
         XCTAssertEqual(reserved, .reserved(cycles: 1))
         XCTAssertEqual(reservations, 1)
-        XCTAssertTrue(h.sentCommands.isEmpty)
+        await h.drain()
+        XCTAssertEqual(h.sentCommands, stopped, "Guidance must not move the neck again")
         XCTAssertEqual(playback.viewModel.viewState.phase, .failed(.modelUnreachable))
         await playback.viewModel.shutdown()
     }

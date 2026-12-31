@@ -32,6 +32,15 @@ struct HermesSessionRecord: Codable, Equatable, Sendable {
     var unsettledRunIDs: [String] = []
     /// IDs of speculative photo submissions not adopted as the final answer. No image or message text is stored.
     var unadoptedPhotoIDs: [UUID]?
+    /// Reset retains cleanup receipts but drops membership in this conversation.
+    /// A compressed conversation may use a different ID for history and for run status.
+    var currentRunIDs: Set<String>?
+
+    mutating func settle(_ id: String) {
+        unsettledRunIDs.removeAll { $0 == id }
+        currentRunIDs?.remove(id)
+        if currentRunIDs?.isEmpty == true { currentRunIDs = nil }
+    }
 }
 
 protocol HermesSessionRecordStore: Sendable {

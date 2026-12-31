@@ -4,6 +4,8 @@ enum ConversationFailureGuidance {
     static let configuration = "ごめんね、返事をする準備ができていないみたい。設定を確認してね。"
     static let inputTooLong = "ちょっと長すぎて、一度に聞ききれなかった。短く分けて話してね。"
     static let listening = "ごめんね、いまは聞き取りがうまくできないみたい。もう一度試してみてね。"
+    static let interrupted = "前の返事が保留中だよ。画面で確認してね。"
+    static let refreshFailed = "会話の続きを確認できなかったよ。もう一度試してね。"
     static let memory = "ごめんね、会話の記憶をうまく読めなかったみたい。"
 }
 

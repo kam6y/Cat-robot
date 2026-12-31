@@ -28,7 +28,6 @@ final class MotionReplyGeneratorTests: XCTestCase {
         await base.finish()
         let values = try await reader.value
         XCTAssertEqual(values, ["返事。"])
-        XCTAssertTrue(generator.supportsStableReplyPrefix)
         XCTAssertEqual(spy.generations.map(\.turn), [old])
         XCTAssertEqual(spy.generations.map(\.succeeded), [true])
         XCTAssertTrue(spy.begins.isEmpty)
@@ -63,7 +62,7 @@ final class MotionReplyGeneratorTests: XCTestCase {
     }
 
     func testUnscopedSuccessOnlyGeneratesAndResetDelegates() async throws {
-        let base = ControlledReply(stablePrefix: false)
+        let base = ControlledReply()
         let spy = MotionControllerSpy()
         let generator = MotionReplyGenerator(base: base, motion: spy)
         let stream = try await generator.streamReply(to: "普通の返答")
@@ -74,7 +73,6 @@ final class MotionReplyGeneratorTests: XCTestCase {
         await generator.reset()
         let resets = await base.resetCount
         XCTAssertEqual(resets, 1)
-        XCTAssertFalse(generator.supportsStableReplyPrefix)
         XCTAssertTrue(spy.generations.isEmpty)
     }
 }

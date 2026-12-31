@@ -35,9 +35,8 @@ final class ReplyPlaybackCoordinatorTests: XCTestCase {
             let first = await speaker.texts
             XCTAssertEqual(first, ["こんにちは。"])
             await speaker.emit(.started)
-            await reply.yield("こんにちは。元気です。")
-            await updates.waitForCaption("こんにちは。元気です。")
-            await reply.yield("こんにちは。元気です。")
+            await reply.yield("こんにちは。元気です")
+            await updates.waitForCaption("こんにちは。元気です")
             if speechFinishesFirst {
                 await speaker.complete()
                 await updates.waitForSentenceFinishes(1)
@@ -51,18 +50,18 @@ final class ReplyPlaybackCoordinatorTests: XCTestCase {
             }
             await speaker.waitUntilCallCount(2)
             let all = await speaker.texts
-            XCTAssertEqual(all, ["こんにちは。", "元気です。"])
+            XCTAssertEqual(all, ["こんにちは。", "元気です"])
             await speaker.complete()
             let result = try await run.value
-            XCTAssertEqual(result, "こんにちは。元気です。")
+            XCTAssertEqual(result, "こんにちは。元気です")
             XCTAssertEqual(updates.finishes, [.full])
             XCTAssertEqual(updates.sentenceStarts, [0, 1])
             XCTAssertEqual(updates.sentenceFinishes, [0, 1])
         }
     }
 
-    func testUnstablePrefixWaitsForFinalReplacementSnapshot() async throws {
-        let reply = ControlledReply(stablePrefix: false)
+    func testConfirmedOnlyReplyIsSpokenFromItsFinalText() async throws {
+        let reply = ControlledReply(sendsDrafts: false)
         let speaker = ControlledSpeaker()
         let updates = PlaybackUpdates()
         let sut = ReplyPlaybackCoordinator(reply: reply, speaker: speaker)
@@ -79,22 +78,6 @@ final class ReplyPlaybackCoordinatorTests: XCTestCase {
         XCTAssertEqual(texts, ["完全に置換した回答"])
         await speaker.complete()
         _ = try await run.value
-    }
-
-    func testRewrittenSpokenPrefixStopsWithoutRepeating() async {
-        let reply = ControlledReply()
-        let speaker = ControlledSpeaker()
-        let sut = ReplyPlaybackCoordinator(reply: reply, speaker: speaker)
-        let run = Task { try await sut.run(prompt: "質問", trace: nil, onUpdate: { _ in }) }
-        await reply.waitUntilRequested()
-        await reply.yield("確定。次")
-        await speaker.waitUntilCallCount(1)
-        await reply.yield("別の文。次")
-        await assertFailure(run, .modelGenerationFailed)
-        let texts = await speaker.texts
-        let stops = await speaker.stopCount
-        XCTAssertEqual(texts, ["確定。"])
-        XCTAssertGreaterThan(stops, 0)
     }
 
     func testGenerationFailureBeforeDuringAndAfterFirstSpeech() async {

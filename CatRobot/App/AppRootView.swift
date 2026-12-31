@@ -93,6 +93,15 @@ struct AppRootView: View {
         } message: {
             Text("切り替えた後、アプリの履歴には新しい会話だけが表示されます。これまでの会話は Hermes に残ります。")
         }
+        .alert("前の返事の保留を解除しますか？", isPresented: Binding(
+            get: { coordinator.pendingResolution != nil }, set: { _ in }
+        ), presenting: coordinator.pendingResolution) { id in
+            Button("キャンセル", role: .cancel, action: coordinator.cancelResolution)
+            Button("保留を解除する") { coordinator.confirmResolution(id) }
+        } message: { _ in
+            Text("前の返事が届かないことがあります。待機中の処理は再開される場合があります。質問を送り直さず、同じ会話を続けます。")
+        }
+        .onChange(of: conversationState.memoryState) { coordinator.cancelResolution() }
         .sheet(isPresented: Binding(get: { coordinator.showsVoiceSettings },
                                     set: { if !$0 { coordinator.closeVoiceSettings() } })) {
             switch coordinator.sheet {

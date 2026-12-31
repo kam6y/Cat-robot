@@ -138,12 +138,11 @@ final class JapanesePronunciationServiceTests: XCTestCase {
             let output = try await service.normalize(input)
             XCTAssertEqual(output, input)
         }
-        var buffer = ReplySentenceStreamBuffer()
         let original = "見てね。HTTPS://example.test/?q=YouTube+iPhone 次。"
-        let sentences = try buffer.receive(original, final: true)
+        let sentences = try ReplySentenceBuffer.sentences(in: original)
         var spoken = ""
-        for sentence in sentences { spoken += try await service.normalize(sentence.original) }
-        XCTAssertEqual(sentences.map(\.original).joined(), original)
+        for sentence in sentences { spoken += try await service.normalize(sentence) }
+        XCTAssertEqual(sentences.joined(), original)
         XCTAssertTrue(spoken.contains("HTTPS://example.test/?q=YouTube+iPhone"))
     }
 

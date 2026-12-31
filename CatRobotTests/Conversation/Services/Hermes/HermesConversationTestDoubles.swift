@@ -16,6 +16,7 @@ actor FakeHermesServer: HermesTransport {
     private var runReplies: [Reply]
     private var pollReplies: [String: [Reply]]
     private var stopReplies: [String: [Reply]]
+    private var resolutions: [Reply]
     private var historyReplies: [Reply]
     private var capabilityReplies: [Reply]
     private(set) var cancelledGates: Set<String> = []
@@ -28,6 +29,7 @@ actor FakeHermesServer: HermesTransport {
         case unavailable
         case unauthorized
         case gatedRefusal(String)
+        case gatedLine(String, String)
         /// 行を順に渡す。holdOpen なら、渡し終えても読む側が閉じるまで（取消まで）開いたままにする。
         case lines([String], holdOpen: Bool)
     }
@@ -37,7 +39,8 @@ actor FakeHermesServer: HermesTransport {
     private(set) var closedEventStreams = 0
     /// polls と stops は run id ごと。最後の 1 件はくり返す。stops の既定は installed Hermes の stopping 応答。
     init(runs: [Reply] = [], polls: [String: [Reply]] = [:], stops: [String: [Reply]] = [:], history: [Reply] = [],
-         capabilities: [Reply] = [], events: [String: EventScript] = [:]) {
+         capabilities: [Reply] = [], events: [String: EventScript] = [:], resolutions: [Reply] = []) {
+        self.resolutions = resolutions
         runReplies = runs
         pollReplies = polls
         stopReplies = stops
@@ -54,6 +57,10 @@ actor FakeHermesServer: HermesTransport {
         switch eventScripts[String(parts[parts.count - 2])] ?? .unavailable {
         case .unavailable:
             return nil
+        case let .gatedLine(name, line):
+            await waitAtGate(name)
+            defer { closedEventStreams += 1 }
+            return stop(line)
         case let .gatedRefusal(name):
             await waitAtGate(name)
             throw HermesClientError.unauthorized
@@ -81,6 +88,8 @@ actor FakeHermesServer: HermesTransport {
         let reply: Reply
         if request.method == "POST", path.hasSuffix("/v1/runs") {
             reply = runReplies.isEmpty ? .transportFailure : runReplies.removeFirst()
+        } else if request.method == "POST", path.hasSuffix("/resolve-unknown") {
+            reply = resolutions.isEmpty ? .transportFailure : resolutions.removeFirst()
         } else if request.method == "POST", path.hasSuffix("/stop") {
             let id = String(path.split(separator: "/").dropLast().last ?? "")
             reply = Self.next(&stopReplies, id) ?? .json(200, #"{"run_id":"\#(id)","status":"stopping"}"#)

@@ -20,8 +20,33 @@ enum ReplyDraft: Sendable, Equatable {
     case replacement(String)
 }
 
+enum ReplyInputContext {
+    @TaskLocal static var isVoice = false
+    @TaskLocal static var submission: TypedSubmission?
+}
+
+/// Preserve a draft until its request leaves. The UI may see multiple changes in one run-loop pass.
+final class TypedSubmission: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sent = false
+    private let update: @MainActor @Sendable (Bool) -> Void
+
+    init(update: @escaping @MainActor @Sendable (Bool) -> Void) { self.update = update }
+
+    func markSent() {
+        lock.withLock { sent = true }
+        Task { @MainActor in refresh() }
+    }
+
+    func refused() {
+        lock.withLock { sent = false }
+        Task { @MainActor in refresh() }
+    }
+
+    @MainActor func refresh() { update(lock.withLock { sent }) }
+}
+
 protocol ReplyGenerating: Sendable {
-    var supportsStableReplyPrefix: Bool { get }
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error>
     /// 確定前の本文も届ける返事。nil なら確定した本文だけで、呼び出し側は `streamReply` を使う。
     /// ほかの `ReplyGenerating` を包む型は、必ずこれも転送する（既定の nil のままだと、確定前の文が黙って消える）。
@@ -30,7 +55,6 @@ protocol ReplyGenerating: Sendable {
 }
 
 extension ReplyGenerating {
-    var supportsStableReplyPrefix: Bool { false }
     func streamReplyDrafts(to utterance: String) async throws -> AsyncThrowingStream<ReplyDraft, Error>? { nil }
 }
 

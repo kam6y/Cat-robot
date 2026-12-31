@@ -21,16 +21,16 @@ final class FaceExpressionHarness {
 
 @MainActor
 final class FaceExpressionCoordinatorTests: XCTestCase {
-    func testPendingHoldStartsAtActualSpeechInsteadOfGeneration() async {
+    func testExpressionAppearsAtOnceAndSpeechDoesNotExtendIt() async {
         let h = FaceExpressionHarness(), turn = MotionTurnID()
         h.sut.beginTurn(turn)
         XCTAssertEqual(h.sut.reserve(.init(expression: .happy), for: turn), .reserved)
-        await h.clock.advance(by: 20)
-        XCTAssertNil(h.sut.heldExpression)
+        XCTAssertEqual(h.sut.heldExpression, .happy)
+        await h.clock.advance(by: 2)
         h.sut.generationFinished(turn, outcome: .success)
         h.sut.speechStarted(turn)
         XCTAssertEqual(h.sut.heldExpression, .happy)
-        await h.clock.advance(by: 2.99)
+        await h.clock.advance(by: 0.99)
         XCTAssertEqual(h.sut.heldExpression, .happy)
         await h.clock.advance(by: 0.01)
         XCTAssertNil(h.sut.heldExpression)
@@ -87,7 +87,7 @@ final class FaceExpressionCoordinatorTests: XCTestCase {
         XCTAssertNil(h.sut.heldExpression)
     }
 
-    func testSuccessfulGenerationKeepsPendingButRejectsLateToolsAndDuplicateStart() async {
+    func testSuccessfulGenerationKeepsTheHoldButRejectsLateRequests() async {
         let h = FaceExpressionHarness(), turn = MotionTurnID()
         h.sut.beginTurn(turn)
         _ = h.sut.reserve(.init(expression: .happy), for: turn)
@@ -98,15 +98,6 @@ final class FaceExpressionCoordinatorTests: XCTestCase {
         await h.clock.advance(by: 2.5)
         h.sut.speechStarted(turn)
         await h.clock.advance(by: 0.5)
-        XCTAssertNil(h.sut.heldExpression)
-    }
-
-    func testSpeechFinishedBeforeStartCannotReleaseAPendingExpression() {
-        let h = FaceExpressionHarness(), turn = MotionTurnID()
-        h.sut.beginTurn(turn)
-        _ = h.sut.reserve(.init(expression: .happy), for: turn)
-        h.sut.speechFinished(turn)
-        h.sut.speechStarted(turn)
         XCTAssertNil(h.sut.heldExpression)
     }
 
@@ -122,11 +113,11 @@ final class FaceExpressionCoordinatorTests: XCTestCase {
             ("reset", { controller, _ in controller.reset() })
         ]
         for (name, invalidate) in invalidations {
-            for alreadyPlaying in [false, true] {
+            for speaking in [false, true] {
                 let h = FaceExpressionHarness(), turn = MotionTurnID()
                 h.sut.beginTurn(turn)
                 _ = h.sut.reserve(.init(expression: .happy), for: turn)
-                if alreadyPlaying { h.sut.speechStarted(turn) }
+                if speaking { h.sut.speechStarted(turn) }
                 invalidate(h.sut, turn)
                 XCTAssertNil(h.sut.heldExpression, name)
                 h.sut.setVisible(true)
