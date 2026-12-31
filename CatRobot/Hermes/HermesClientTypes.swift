@@ -28,6 +28,15 @@ enum HermesClientError: Error, Equatable, Sendable {
     case runNotFound
 }
 
+/// URL path と body に入れてよい run・session・binding・call の ID（ASCII の英数字と - _、1〜128 byte）。
+enum HermesIdentifier {
+    static func isValid(_ value: String) -> Bool {
+        (1...128).contains(value.utf8.count) && value.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+}
+
 /// Windows 専用 API_SERVER_KEY。description にも debugDescription にも値を出さない。
 struct HermesCredential: Equatable, Sendable, CustomStringConvertible, CustomDebugStringConvertible {
     let apiKey: String

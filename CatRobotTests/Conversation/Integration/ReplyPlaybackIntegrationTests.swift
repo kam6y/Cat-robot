@@ -78,19 +78,25 @@ final class ReplyPlaybackIntegrationTests: XCTestCase {
     }
 
     func testTypedAndVoiceWaitForGenerationAndAllSentences() async {
-        for voice in [false, true] {
+        for (voice, resumes) in [(false, false), (false, true), (true, true)] {
             let harness = PlaybackIntegrationHarness()
             let run: Task<Void, Never>
-            if voice { run = await harness.beginVoiceTurn() }
-            else { run = Task { await harness.viewModel.submitTypedText("二文で答えて") } }
+            if voice {
+                run = await harness.beginVoiceTurn()
+            } else {
+                if resumes { await harness.viewModel.startConversation() }
+                run = Task { await harness.viewModel.submitTypedText("二文で答えて") }
+            }
             await harness.reply.waitUntilRequested()
+            let requestWasVoice = await harness.reply.lastRequestWasVoice
+            XCTAssertEqual(requestWasVoice, voice, "Only a spoken request can control the device volume")
             await harness.reply.yield("こんにちは。元")
             await harness.speaker.waitUntilCallCount(1)
             XCTAssertEqual(harness.viewModel.viewState.phase, .thinking, "Enqueued speech has not started")
             await harness.speaker.emit(.started)
             await harness.waitForPhase(.speaking)
             let startsDuringFirst = await harness.recognizer.startCount
-            XCTAssertEqual(startsDuringFirst, voice ? 1 : 0)
+            XCTAssertEqual(startsDuringFirst, resumes ? 1 : 0)
             await harness.reply.yield("こんにちは。元気です。")
             await harness.waitForState { $0.caption == "こんにちは。元気です。" }
             await harness.speaker.complete()
@@ -105,8 +111,8 @@ final class ReplyPlaybackIntegrationTests: XCTestCase {
             await harness.speaker.complete()
             await run.value
             let startsAfter = await harness.recognizer.startCount
-            XCTAssertEqual(startsAfter, voice ? 2 : 0)
-            XCTAssertEqual(harness.viewModel.viewState.phase, voice ? .listening : .paused)
+            XCTAssertEqual(startsAfter, resumes ? 2 : 0)
+            XCTAssertEqual(harness.viewModel.viewState.phase, resumes ? .listening : .paused)
             let texts = await harness.speaker.texts
             XCTAssertEqual(texts, ["こんにちは。", "元気です。"])
             XCTAssertEqual(harness.traces.events.last?.outcome, .success)

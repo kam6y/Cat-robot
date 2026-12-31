@@ -26,6 +26,11 @@ final class RobotLink: RobotLinkControlling {
         let id: UUID
         let continuation: CheckedContinuation<Data, Error>
     }
+    /// Only the first read is on the wire; the deadline belongs to it.
+    private struct ReadQueue {
+        var pending: [PendingRead] = []
+        var deadline: TimeInterval?
+    }
     private struct Recovery {
         let startedAt: TimeInterval
         let seq: UInt8
@@ -72,8 +77,7 @@ final class RobotLink: RobotLinkControlling {
     private var recovery: Recovery?
     private var commands: [QueuedCommand] = []
     private var invalidTokens: Set<UUID> = []
-    private var reads: [RobotCharacteristic: [PendingRead]] = [:]
-    private var readDeadlines: [RobotCharacteristic: TimeInterval] = [:]
+    private var reads: [RobotCharacteristic: ReadQueue] = [:]
 
     init(transport: any RobotTransport, clock: any RobotClock, preferences: RobotPreferences) {
         self.transport = transport
@@ -241,15 +245,17 @@ final class RobotLink: RobotLinkControlling {
         let id = UUID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                reads[characteristic, default: []].append(.init(id: id, continuation: continuation))
-                if reads[characteristic]?.count == 1 {
-                    readDeadlines[characteristic] = clock.now + 3
-                    transport.read(characteristic, attempt: attempt)
-                }
+                reads[characteristic, default: .init()].pending.append(.init(id: id, continuation: continuation))
+                if reads[characteristic]?.pending.count == 1 { startRead(characteristic, attempt: attempt) }
             }
         } onCancel: {
             Task { @MainActor [weak self] in self?.cancelRead(id, characteristic: characteristic) }
         }
+    }
+
+    private func startRead(_ characteristic: RobotCharacteristic, attempt: UUID) {
+        reads[characteristic]?.deadline = clock.now + 3
+        transport.read(characteristic, attempt: attempt)
     }
 
     private func startTransport() {
@@ -306,14 +312,9 @@ final class RobotLink: RobotLinkControlling {
         closeDeadline = nil
         retryAt = nil
         connectCalled = direct
+        resetConnectionState()
         preparation = .gatt
         preparationDeadline = clock.now + 5
-        pairingRemaining = nil
-        initialRestObserved = false
-        snapshot.automaticWrite = nil
-        automaticMotionBlockedUntilRest = false
-        recovery = nil
-        nextPingAt = nil
         snapshot = RobotLinkSnapshot(state: .connecting, device: device,
                                      discoveredDevices: snapshot.discoveredDevices,
                                      wakeMotionDeadline: snapshot.wakeMotionDeadline)
@@ -484,7 +485,7 @@ final class RobotLink: RobotLinkControlling {
             terminate(.timedOut)
             return
         }
-        if readDeadlines.values.contains(where: { clock.now + 0.000_001 >= $0 }) {
+        if reads.values.contains(where: { ($0.deadline ?? .infinity) <= clock.now + 0.000_001 }) {
             terminate(.timedOut)
             return
         }
@@ -557,32 +558,22 @@ final class RobotLink: RobotLinkControlling {
                   snapshot.automaticWrite?.token == replacingAutomaticToken,
                   case .move = command,
                   snapshot.status?.isFreeOfOwnedMotion == true else { return false }
-            guard !commands.contains(where: { queued in
-                guard queued.priority != .automaticSettlement else { return false }
-                return queued.command.isMotionCommand
-            }) else { return false }
-            return motionIsAvailable
+            return !hasQueuedMotion(where: { $0 != .automaticSettlement }) && motionIsAvailable
         }
         guard applicationActive else { return false }
         let atRest = snapshot.status?.isAtRest == true
         let mayReplaceAutomatic = snapshot.automaticWrite != nil && snapshot.status?.isFreeOfOwnedMotion == true
         if priority == .toolMotion {
             guard mayReplaceAutomatic || (atRest && !automaticMotionBlockedUntilRest) else { return false }
-            guard !commands.contains(where: { queued in
-                guard queued.priority == .calibration || queued.priority == .manualStop else { return false }
-                return queued.command.isMotionCommand
-            }) else { return false }
+            guard !hasQueuedMotion(where: { $0 == .calibration || $0 == .manualStop }) else { return false }
         }
-        if priority == .tracking || priority == .idleMotion {
+        if priority.isAutomatic {
             guard case .move = command else { return false }
             let mayReplaceOwned = mayReplaceAutomatic
                 && (priority == .tracking || snapshot.automaticWrite?.priority == .idleMotion)
             guard mayReplaceOwned || (atRest && !automaticMotionBlockedUntilRest) else { return false }
             // Never replace a manual/tool command still waiting for BLE capacity.
-            guard !commands.contains(where: { queued in
-                guard queued.priority != priority else { return false }
-                return queued.command.isMotionCommand
-            }) else { return false }
+            guard !hasQueuedMotion(where: { $0 != priority }) else { return false }
         }
         switch command {
         case .setCalibration:
@@ -600,6 +591,11 @@ final class RobotLink: RobotLinkControlling {
         default: break
         }
         return motionIsAvailable
+    }
+
+    /// A command that moves or stops the neck still waits for BLE capacity in one of these lanes.
+    private func hasQueuedMotion(where matches: (RobotCommandPriority) -> Bool) -> Bool {
+        commands.contains { $0.command.isMotionCommand && matches($0.priority) }
     }
 
     private var motionIsAvailable: Bool {
@@ -652,7 +648,7 @@ final class RobotLink: RobotLinkControlling {
             transport.writeCommand(command.data, attempt: attempt)
             switch command.command {
             case .move, .center, .gestureAt, .stop, .torque, .setCalibration:
-                snapshot.automaticWrite = command.priority == .tracking || command.priority == .idleMotion
+                snapshot.automaticWrite = command.priority.isAutomatic
                     ? .init(token: command.token, command: command.command, at: clock.now, priority: command.priority) : nil
                 automaticMotionBlockedUntilRest = snapshot.automaticWrite == nil
                 publish()
@@ -664,27 +660,22 @@ final class RobotLink: RobotLinkControlling {
     }
 
     private func completeRead(_ characteristic: RobotCharacteristic, data: Data, attempt: UUID) {
-        guard var pending = reads[characteristic], !pending.isEmpty else { return }
+        guard var pending = reads[characteristic]?.pending, !pending.isEmpty else { return }
         let completed = pending.removeFirst()
-        reads[characteristic] = pending
-        readDeadlines[characteristic] = nil
+        reads[characteristic] = ReadQueue(pending: pending)
         if characteristic == .status, recovery != nil { recovery?.readCompleted = true }
         completed.continuation.resume(returning: data)
-        if !pending.isEmpty {
-            readDeadlines[characteristic] = clock.now + 3
-            transport.read(characteristic, attempt: attempt)
-        }
+        if !pending.isEmpty { startRead(characteristic, attempt: attempt) }
     }
 
     private func cancelRead(_ id: UUID, characteristic: RobotCharacteristic) {
-        guard var pending = reads[characteristic], let index = pending.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = reads[characteristic]?.pending.firstIndex(where: { $0.id == id }) else { return }
         if index == 0 {
             // Without request IDs on GATT reads, advancing after a cancelled read could consume its late value.
             terminate(.cancelled)
         } else {
-            let cancelled = pending.remove(at: index)
-            reads[characteristic] = pending
-            cancelled.continuation.resume(throwing: RobotLinkFailure.cancelled)
+            let cancelled = reads[characteristic]?.pending.remove(at: index)
+            cancelled?.continuation.resume(throwing: RobotLinkFailure.cancelled)
         }
     }
 
@@ -693,10 +684,16 @@ final class RobotLink: RobotLinkControlling {
             authenticatedDeviceIDs.remove(device.id)
         }
         removeCommands(where: { _ in true }, error: reason)
-        let pending = reads.values.flatMap { $0 }
+        let pending = reads.values.flatMap(\.pending)
         reads.removeAll()
-        readDeadlines.removeAll()
         for read in pending { read.continuation.resume(throwing: reason) }
+        resetConnectionState()
+        snapshot.motionAvailable = false
+        snapshot.connectionID = nil
+    }
+
+    /// Nothing observed on one connection may carry over to the next.
+    private func resetConnectionState() {
         preparation = .none
         preparationDeadline = nil
         pairingRemaining = nil
@@ -705,8 +702,6 @@ final class RobotLink: RobotLinkControlling {
         automaticMotionBlockedUntilRest = false
         recovery = nil
         nextPingAt = nil
-        snapshot.motionAvailable = false
-        snapshot.connectionID = nil
     }
 
     private func terminate(_ reason: RobotLinkFailure) {

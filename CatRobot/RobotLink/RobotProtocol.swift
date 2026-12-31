@@ -85,6 +85,9 @@ struct RobotStatus: Equatable, Sendable {
     let rejectedCount: UInt8
     let saveSeq: UInt8
 
+    /// Angles arrive in 0.1° units.
+    var yawDegrees: Double { Double(yawDeci) / 10 }
+    var pitchDegrees: Double { Double(pitchDeci) / 10 }
     /// Firmware accepts motion only while idle or active.
     var isOperational: Bool { state == .idle || state == .active }
     /// Flags only: no move, gesture, or return in progress. Readiness is checked separately.

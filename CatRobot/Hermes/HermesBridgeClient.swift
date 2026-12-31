@@ -66,7 +66,7 @@ actor HermesBridgeClient {
             let response = try await send("POST", path: "bridge/bindings", status: 201,
                                           body: JSONEncoder().encode(DeviceInput(deviceID: configuration.deviceID)))
             let binding: HermesBinding = try decode(response.body)
-            guard Self.isSafeID(binding.bindingID), binding.generation > 0, (binding.generation < Int.max),
+            guard HermesIdentifier.isValid(binding.bindingID), binding.generation > 0, (binding.generation < Int.max),
                   binding.expiresAt.timeIntervalSince1970.isFinite, binding.expiresAt > (await clock.now()) else {
                 throw HermesClientError.malformedResponse
             }
@@ -87,7 +87,7 @@ actor HermesBridgeClient {
             let response = try await send("POST", path: "bridge/bindings/\(binding.bindingID)/run", status: 202,
                                           body: JSONEncoder().encode(RunInput(input: input)), timeout: Self.submitRequestTimeout)
             let payload: RunPayload = try decode(response.body)
-            guard Self.isSafeID(payload.runID), !payload.status.isEmpty else { throw HermesClientError.malformedResponse }
+            guard HermesIdentifier.isValid(payload.runID), !payload.status.isEmpty else { throw HermesClientError.malformedResponse }
             guard phase == .submitting else { throw HermesClientError.invalidBridgeState }
             let run = HermesRunState(runID: payload.runID, status: .init(rawValue: payload.status),
                                      sessionID: payload.sessionID, output: nil)
@@ -116,7 +116,7 @@ actor HermesBridgeClient {
         receipts = receipts.filter { $0.value.expiresAt > now }
         guard phase == .running, let binding = currentBinding, let run = currentRun,
               call.bindingID == binding.bindingID, call.runID == run.runID, call.generation == generation,
-              Self.isSafeID(call.callID), call.expiresAt > now, binding.expiresAt > now else { return .discarded }
+              HermesIdentifier.isValid(call.callID), call.expiresAt > now, binding.expiresAt > now else { return .discarded }
         if let receipt = receipts[call.callID] { return receipt.outcome }
 
         // await より前に予約する。同時配送も ACK 喪失も再実行・再 POST にはしない。
@@ -191,12 +191,6 @@ actor HermesBridgeClient {
         decoder.dateDecodingStrategy = .secondsSince1970
         guard let value = try? decoder.decode(T.self, from: data) else { throw HermesClientError.malformedResponse }
         return value
-    }
-
-    private static func isSafeID(_ value: String) -> Bool {
-        (1...128).contains(value.utf8.count) && value.utf8.allSatisfy {
-            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
-        }
     }
 
     private struct DeviceInput: Encodable { let deviceID: String }

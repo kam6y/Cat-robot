@@ -48,7 +48,7 @@ actor HermesRunClient {
     func createRun(input: String, sessionID: String, idempotencyKey: UUID, instructions: String? = nil,
                    options: HermesRunOptions? = nil, image: Data? = nil,
                    isolation: isolated (any Actor)? = nil) async throws -> HermesRunHandle {
-        guard Self.isValidRunID(sessionID) else { throw HermesClientError.invalidSessionID }
+        guard HermesIdentifier.isValid(sessionID) else { throw HermesClientError.invalidSessionID }
         let content: RunContent = image.map { .withImage(text: input, jpeg: $0) } ?? .text(input)
         return try await postRun(ModelInput(input: content, sessionID: sessionID, instructions: instructions, options: options),
                                  idempotencyKey: idempotencyKey, isolation: isolation)
@@ -61,7 +61,7 @@ actor HermesRunClient {
     func awaitRunSignal(id: String, onProgress: @escaping @Sendable (HermesRunProgress) -> Void,
                         onFirstLine: (@Sendable () -> Void)? = nil,
                         isolation: isolated (any Actor)? = nil) async -> HermesRunSignal {
-        guard Self.isValidRunID(id), !Task.isCancelled else { return .unavailable }
+        guard HermesIdentifier.isValid(id), !Task.isCancelled else { return .unavailable }
         let request = authorizedRequest("GET", path: "v1/runs/\(id)/events", headers: ["Accept": "text/event-stream"],
                                         timeout: Self.eventStreamIdleTimeout)
         let reader = HermesRunEventReader(runID: id, onProgress: onProgress, onFirstLine: onFirstLine)
@@ -92,7 +92,7 @@ actor HermesRunClient {
     /// Hermes が正本の会話履歴の最新ページ（古い順）。応答の session_id は圧縮後の tip を指すことがある。
     /// Hermes に行が無い session（初回 run 前の新しい id、または Hermes 側で消えた session）は sessionNotFound。
     func history(sessionID: String, limit: Int = 100) async throws -> HermesSessionHistory {
-        guard Self.isValidRunID(sessionID) else { throw HermesClientError.invalidSessionID }
+        guard HermesIdentifier.isValid(sessionID) else { throw HermesClientError.invalidSessionID }
         let query = [URLQueryItem(name: "order", value: "latest"), URLQueryItem(name: "limit", value: String(limit)),
                      URLQueryItem(name: "inline_images", value: "false")]
         let response = try await exchange("GET", path: "api/sessions/\(sessionID)/messages", query: query)
@@ -102,7 +102,7 @@ actor HermesRunClient {
         }
         guard response.statusCode == 200 else { throw HermesClientError.httpStatus(response.statusCode) }
         guard let payload = try? JSONDecoder().decode(HistoryPayload.self, from: response.body),
-              Self.isValidRunID(payload.session_id) else {
+              HermesIdentifier.isValid(payload.session_id) else {
             throw HermesClientError.malformedResponse
         }
         return HermesSessionHistory(sessionID: payload.session_id, messages: payload.data)
@@ -120,7 +120,7 @@ actor HermesRunClient {
     }
 
     func run(id: String, timeout: TimeInterval? = nil) async throws -> HermesRunState {
-        guard Self.isValidRunID(id) else { throw HermesClientError.invalidRunID }
+        guard HermesIdentifier.isValid(id) else { throw HermesClientError.invalidRunID }
         let response = try await send("GET", path: "v1/runs/\(id)", expectedStatus: 200, timeout: timeout)
         let payload = try Self.decodeRun(response.body)
         guard payload.run_id == id else { throw HermesClientError.malformedResponse }
@@ -130,7 +130,7 @@ actor HermesRunClient {
     /// stop の応答が告げた status（stopping、またはすでに終わっていた run の terminal）。応答に無ければ nil。
     @discardableResult
     func stop(id: String, timeout: TimeInterval? = nil) async throws -> HermesRunStatus? {
-        guard Self.isValidRunID(id) else { throw HermesClientError.invalidRunID }
+        guard HermesIdentifier.isValid(id) else { throw HermesClientError.invalidRunID }
         let response = try await send("POST", path: "v1/runs/\(id)/stop", timeout: timeout)
         guard !response.body.isEmpty else { return nil }
         guard let payload = try? JSONDecoder().decode(StopPayload.self, from: response.body),
@@ -140,7 +140,7 @@ actor HermesRunClient {
 
     func awaitTerminal(id: String, deadline: Duration) async throws -> HermesRunState {
         let start = await clock.now()
-        let limit = TimeInterval(deadline.components.seconds) + Double(deadline.components.attoseconds) / 1e18
+        let limit = deadline.timeInterval
         var lastStatus: String?
         while true {
             try Task.checkCancellation()
@@ -277,16 +277,10 @@ actor HermesRunClient {
     }
 
     private static func decodeRun(_ body: Data) throws -> RunPayload {
-        guard let payload = try? JSONDecoder().decode(RunPayload.self, from: body), isValidRunID(payload.run_id) else {
+        guard let payload = try? JSONDecoder().decode(RunPayload.self, from: body), HermesIdentifier.isValid(payload.run_id) else {
             throw HermesClientError.malformedResponse
         }
         return payload
-    }
-
-    private static func isValidRunID(_ id: String) -> Bool {
-        (1...128).contains(id.utf8.count) && id.utf8.allSatisfy {
-            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
-        }
     }
 }
 

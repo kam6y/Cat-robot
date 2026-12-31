@@ -67,6 +67,14 @@ enum ConversationServiceError: Error, Equatable, Sendable {
     case cancelled
 }
 
+extension ConversationServiceError {
+    /// Keeps a known service error and reports cancellation as such; anything else becomes `fallback`.
+    init(_ error: any Error, otherwise fallback: Self) {
+        if let known = error as? Self { self = known }
+        else { self = error is CancellationError ? .cancelled : fallback }
+    }
+}
+
 enum AudioSessionEvent: Equatable, Sendable {
     case interruptionBegan
     case interruptionEnded(shouldResume: Bool)

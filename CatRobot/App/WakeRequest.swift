@@ -8,62 +8,57 @@ final class WakeRequest {
     static let shared = WakeRequest()
     enum Action { case ordinary, wait, manual, dock, sleep }
 
+    /// 結果を持つのは今の要求だけ。手動で起こした後、同じロボットの古い認証が届くこともある。
+    private enum State {
+        case idle
+        case polling(UUID, Task<UUID?, Never>)
+        case presenting(UUID, foregroundWaiting: Bool)
+        case dock(recheck: () -> Bool)
+        case manual
+        case sleep
+    }
+
     private(set) var revision = 0
-    @ObservationIgnored private var polling: Task<UUID?, Never>?
-    @ObservationIgnored private var requestID: UUID?
-    @ObservationIgnored private var action: Action = .ordinary
-    @ObservationIgnored private var recheck: (() -> Bool)?
-    @ObservationIgnored private var foregroundWaiting = false
+    @ObservationIgnored private var state: State = .idle
 
     func dock(_ connection: DockConnection, present: () async throws -> Void) async {
-        guard requestID == nil, action == .ordinary else { return }
+        guard case .idle = state else { return }
         let id = UUID()
-        requestID = id
         let deadline = connection.deadline
         let task = Task { await connection.waitForMatch(until: deadline) }
-        polling = task
+        state = .polling(id, task)
         let target = await withTaskCancellationHandler {
             await task.value
         } onCancel: { task.cancel() }
-        guard requestID == id else { return }
-        polling = nil
+        guard case .polling(let current, _) = state, current == id else { return }
         guard let target, connection.isConnected(target), connection.clock.now < deadline,
               !Task.isCancelled else {
-            cancel()
+            state = .idle
             return
         }
 
-        action = .wait
+        state = .presenting(id, foregroundWaiting: false)
         do {
             try await present()
             try Task.checkCancellation()
-            guard requestID == id else { return }
-            recheck = { connection.isConnected(target) }
-            action = .dock
+            guard case .presenting(let current, _) = state, current == id else { return }
+            state = .dock { connection.isConnected(target) }
             revision &+= 1
         } catch {
-            guard requestID == id else { return }
-            let visible = foregroundWaiting
-            cancel()
-            if visible {
-                action = .sleep
-                revision &+= 1
-            }
+            guard case .presenting(let current, let visible) = state, current == id else { return }
+            state = visible ? .sleep : .idle
+            if visible { revision &+= 1 }
         }
     }
 
     func cancel() {
-        polling?.cancel()
-        polling = nil
-        requestID = nil
-        action = .ordinary
-        recheck = nil
-        foregroundWaiting = false
+        if case .polling(_, let task) = state { task.cancel() }
+        state = .idle
     }
 
     func manual() {
         cancel()
-        action = .manual
+        state = .manual
         revision &+= 1
     }
 
@@ -74,12 +69,17 @@ final class WakeRequest {
 
     /// Consume only while the scene is active. An ordinary app launch supersedes a pending poll.
     func take() -> Action {
-        if action == .wait {
-            foregroundWaiting = true
+        let action: Action
+        switch state {
+        case .presenting(let id, _):
+            state = .presenting(id, foregroundWaiting: true)
             return .wait
+        case .idle, .polling: action = .ordinary
+        case .manual: action = .manual
+        case .sleep: action = .sleep
+        case .dock(let recheck): action = recheck() ? .dock : .sleep
         }
-        defer { cancel() }
-        if action == .dock, recheck?() != true { return .sleep }
+        cancel()
         return action
     }
 }

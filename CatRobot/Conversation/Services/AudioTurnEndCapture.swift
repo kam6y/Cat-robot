@@ -370,7 +370,7 @@ private final class AudioTurnEndResampler {
         }
         let ratio = targetFormat.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount((Double(buffer.frameLength) * ratio).rounded(.up) + 32)
-        let input = AudioTurnEndConverterInput(buffer: buffer)
+        let input = AudioConverterInput(buffer: buffer, exhaustedStatus: .noDataNow)
         while true {
             guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
                 throw AudioTurnModelError.invalidInput
@@ -401,25 +401,5 @@ private final class AudioTurnEndResampler {
         guard buffer.frameLength > 0 else { return }
         guard let data = buffer.floatChannelData else { throw AudioTurnModelError.invalidInput }
         samples.append(contentsOf: UnsafeBufferPointer(start: data[0], count: Int(buffer.frameLength)))
-    }
-}
-
-/// AVAudioConverter の入力ブロックに 1 回だけバッファを渡す。
-private final class AudioTurnEndConverterInput: @unchecked Sendable {
-    private let buffer: AVAudioPCMBuffer
-    private var supplied = false
-
-    init(buffer: AVAudioPCMBuffer) {
-        self.buffer = buffer
-    }
-
-    func next(status: UnsafeMutablePointer<AVAudioConverterInputStatus>) -> AVAudioBuffer? {
-        guard !supplied else {
-            status.pointee = .noDataNow
-            return nil
-        }
-        supplied = true
-        status.pointee = .haveData
-        return buffer
     }
 }

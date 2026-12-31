@@ -13,3 +13,8 @@ final class SystemRobotClock: RobotClock {
         try await Task.sleep(for: .seconds(max(0, deadline - now)))
     }
 }
+
+extension Duration {
+    /// Seconds, for clocks and deadlines measured with TimeInterval.
+    var timeInterval: TimeInterval { Double(components.seconds) + Double(components.attoseconds) / 1e18 }
+}

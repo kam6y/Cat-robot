@@ -19,20 +19,31 @@ final class CatFaceLifePresentationTests: XCTestCase {
     }
 
     func testVisibleSleepyTransitionShowsYawnAndSpeechClearsIt() async throws {
-        let fixture = LiveFaceFixture()
+        let clock = ManualRobotClock()
+        let fixture = LiveFaceFixture(runner: CatFaceLifeRunner(clock: clock))
         let (window, host) = try host(fixture)
         defer { releaseWindow(window) }
-        try await Task.sleep(for: .milliseconds(250))
+        let listening = try await waitUntil { clock.pendingSleepCount == 1 }
+        XCTAssertTrue(listening)
         fixture.state.inactivity = .sleepy
-        try await Task.sleep(for: .milliseconds(2_600))
-        // Interrupt at the peak, before encoding attachments or scanning full-resolution images.
+        // Only advance the keyframe clock. SwiftUI still draws and interpolates in real time.
+        let frames = CatFaceLifePlanner.yawn().frames
+        let firstDelay = try XCTUnwrap(frames.first?.waitDuration)
+        let started = try await waitUntil { clock.nextDeadline == firstDelay }
+        XCTAssertTrue(started, "Expected the first yawn frame")
+        for frame in frames.prefix(while: { $0.appearance.yawn == 0 }) {
+            await clock.advance(by: frame.waitDuration)
+        }
+        let open = try await waitUntil {
+            ((try? self.lowerMouthCoralPixels(self.settleRendering(host.view))) ?? 0) > 200
+        }
+        XCTAssertTrue(open)
         let peak = snapshot(host.view)
         fixture.state.phase = .speaking
         fixture.state.mouthPose = .closed
 
-        // SwiftUI can start drawing late on a busy simulator. Sample at 1x, well before
-        // the uninterrupted yawn would finish closing (3.2 s + 0.7 s from onset).
-        let cleared = try await waitUntil(timeout: .milliseconds(750)) {
+        // The clock stays at the peak. Natural release cannot satisfy the speech check.
+        let cleared = try await waitUntil {
             (try? self.lowerMouthCoralPixels(self.settleRendering(host.view))) == 0
         }
         let interrupted = snapshot(host.view)
@@ -109,8 +120,13 @@ final class CatFaceLifePresentationTests: XCTestCase {
 
 @MainActor
 private final class LiveFaceFixture: ObservableObject {
+    let runner: CatFaceLifeRunner
     @Published var state = ConversationViewState.listening
     @Published var visible = true
+
+    init(runner: CatFaceLifeRunner = CatFaceLifeRunner()) {
+        self.runner = runner
+    }
 }
 
 private struct LiveFaceScene: View {
@@ -119,7 +135,7 @@ private struct LiveFaceScene: View {
         ConversationView(state: fixture.state,
             actions: .init(toggleListening: {}, showTypedInput: {}, hideTypedInput: {},
                            updateTypedText: { _ in }, sendTypedText: {}, performRecovery: { _ in }),
-            isFaceLifeVisible: fixture.visible)
+            isFaceLifeVisible: fixture.visible, faceLifeOverride: fixture.runner)
             .environment(\.scenePhase, .active)
             .ignoresSafeArea()
     }

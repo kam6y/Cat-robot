@@ -96,6 +96,48 @@ final class WakeRequestTests: XCTestCase {
         XCTAssertEqual(wake.take(), .manual)
     }
 
+    func testLatePresentationCannotFinishANewerRequestForTheSameRobot() async {
+        let wake = WakeRequest(), robot = UUID()
+        let dock = DockConnection(clock: ManualRobotClock(), target: { robot }, read: { .connected([robot]) })
+        for cancelFirst in [false, true] {
+            let first = ConversationTestGate()
+            var presenting = false
+            let pending = Task { @MainActor in
+                await wake.dock(dock) {
+                    presenting = true
+                    await first.wait()
+                    if cancelFirst { throw CancellationError() }
+                }
+            }
+            guard await pollUntil({ presenting }) else {
+                pending.cancel()
+                await first.open()
+                await pending.value
+                return XCTFail("First dock request never reached presentation")
+            }
+            wake.manual()
+            XCTAssertEqual(wake.take(), .manual)
+            let revision = wake.revision
+            var presentedAgain = false
+            await wake.dock(dock) {
+                presentedAgain = true
+                XCTAssertEqual(wake.take(), .wait)
+                await first.open()
+                await pending.value
+                XCTAssertEqual(wake.revision, revision)
+                XCTAssertEqual(wake.take(), .wait)
+            }
+            if !presentedAgain {
+                await first.open()
+                await pending.value
+                return XCTFail("Second dock request never reached presentation")
+            }
+            XCTAssertEqual(wake.revision, revision + 1)
+            XCTAssertEqual(wake.take(), .dock)
+            XCTAssertEqual(wake.take(), .ordinary)
+        }
+    }
+
     func testOnlyTheSleepingWidgetWakes() {
         let wake = WakeRequest()
         let activity = NSUserActivity(activityType: "widget")

@@ -15,6 +15,7 @@ struct UnreachableReply: ReplyGenerating {
 actor ControlledReply: ReplyGenerating {
     nonisolated let supportsStableReplyPrefix: Bool
     private var continuation: AsyncThrowingStream<String, Error>.Continuation?
+    private(set) var lastRequestWasVoice: Bool?
     private var requests = 0
     private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
     let cancellation = ConversationTestGate()
@@ -28,6 +29,7 @@ actor ControlledReply: ReplyGenerating {
             if case .cancelled = reason { Task { await cancellation.open() } }
         }
         continuation = pair.continuation
+        lastRequestWasVoice = ReplyInputContext.isVoice
         requests += 1
         let ready = waiters.filter { $0.0 <= requests }
         waiters.removeAll { $0.0 <= requests }

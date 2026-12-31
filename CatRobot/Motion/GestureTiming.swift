@@ -8,8 +8,8 @@ enum GestureTiming {
         let pitchVelocity = max(0.1, Double(limits.pitchVelocityDeci) / 10)
         let isExpressive = request.gesture != .center && request.gesture != .lookAtUser
         let origin = isExpressive ? anchor : nil
-        let centering = moveEstimate(yaw: Double(current.yawDeci) / 10 - (origin?.yaw ?? 0),
-                                    pitch: Double(current.pitchDeci) / 10 - (origin?.pitch ?? 0),
+        let centering = moveEstimate(yaw: current.pose.yaw - (origin?.yaw ?? 0),
+                                    pitch: current.pose.pitch - (origin?.pitch ?? 0),
                                     yawVelocity: yawVelocity, pitchVelocity: pitchVelocity)
         // Firmware may shrink an anchored waveform near limits; requested amplitude gives a conservative budget.
         let amplitude = Double(request.amplitudeDeci) / 10

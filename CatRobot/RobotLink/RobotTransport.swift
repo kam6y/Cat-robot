@@ -96,6 +96,14 @@ enum RobotCommandPriority: Int, Comparable, Sendable {
         case .manualStop, .heartbeat, .volume, .calibration: false
         }
     }
+
+    /// Lanes whose written MOVE is recorded as automatic, so a later automatic MOVE can take over from it.
+    var isAutomatic: Bool {
+        switch self {
+        case .tracking, .idleMotion: true
+        case .manualStop, .heartbeat, .volume, .calibration, .toolMotion, .automaticSettlement, .motion, .idlePowerOff: false
+        }
+    }
 }
 
 extension RobotLinkSnapshot {
