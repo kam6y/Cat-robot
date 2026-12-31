@@ -15,6 +15,7 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 
 - **`ConversationComposition.live`**（App）: 本番の依存関係を 1 か所で組み立てる。組み立ての時点では、通信・マイクの起動・モデルの生成・前の会話の読み書き・Keychain の読み出しをしない。返事・可否・前の会話の復旧・履歴画面に同じ `HermesConversationService` を 1 つ渡す。
 - **`AppRootView(composition:onboardingSettings:)`**（App）: composition の全 field を、そのまま既存の init へ渡す。
+- **会話の準備**　音声と文字は接続設定を確認した後、`prepareReply` で履歴の復元と読み上げの準備を並行して進める。両方が終了してから録音や送信、失敗時の案内へ進む。
 - **ドックと手動起動**　`WakeOnDockIntent` が `DockConnection` で選択中の個体の接続だけを照会する。明示切断後は `RobotPreferences.dockWakeSuppressed` で抑止する。`CaRotWidgets` 拡張は寝顔とコントロールの表示だけを受け持つ。寝顔のタップ、コントロールの `OpenCaRotIntent`、ショートカットの `WakeCaRotIntent` はどれも手動起動になる。`OpenCaRotIntent` は型だけを拡張と共有し、`perform()` は本体側に置く。
 - **`WakeRequest`**　前面への移行中に起動要求を保持する。アプリが前面になったときだけ `ConversationAppCoordinator` が受け取り、ドックの場合は同じ接続を再確認する。起動時は `RobotLink` が2秒間、自動動作の予約と送信を止める。
 - **`ConversationAppCoordinator`**（App）: アプリ全体の状態を受け持つ。
@@ -37,15 +38,15 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 - **`ConversationViewState`**: 表示状態を表す値型。
   - `enter(_:caption:)` は phase ごとの口の形と状態文言の表で、この表はここにしかない。
   - 失敗の表示は `presentFailure` が持つ。定型文の読み上げ中は `isSpeakingFailureGuidance` が立ち、phase が speaking のまま文字入力だけを受け付ける（`allowsTypedSubmission`）。
-  - 前の会話の復旧状態は `memoryPresentation` から読む。`restoreFailed` のときだけ復旧カードに「再試行」と「新しい会話を始める」を表示する。自動待機中は再試行できる。会話を切り替えるには猫をタップして起こす。復旧失敗中は起こしても聞き取りを開始しない。
+  - 前の会話の復旧状態は `memoryPresentation` から読む。履歴の喪失、最新履歴の再取得失敗、前の返事の保留で会話を止めるときは復旧カードに「再試行」と「新しい会話を始める」を表示する。自動待機中は再試行できる。会話を切り替えるには猫をタップして起こす。復旧失敗中は起こしても聞き取りを開始しない。
 - **`VoiceTurnLatencyRecorder`**: 音声ターン 1 回分の latency token と `ReplyTrace` を持つ。記録と終了は、所有者（世代・ターン・キャプチャ）が一致したときだけ行う。
   - 所有者（`ConversationTurnOwner`）による取り消しと ViewModel の失敗処理は、同じ `isOwned` の判定を使う。shutdown 中かどうかの確認は ViewModel 側に残す。milestone の記録は、従来どおり世代とターンを直接照合する。
 - **`ReplyPlaybackCoordinator`**: 1 回の返答の生成と再生を、1 つの所有タスクとしてまとめて待つ（join）。
   - 同時に動かせる返答は 1 つだけで、2 つ目は `modelBusy` になる。
-  - `ReplyTurnObserving`（首・表情・視線を 1 つにまとめたもの）へ、beginTurn → speechStarted（1 回だけ）→ speechFinished／cancelTurn の順に知らせる。
+  - `ReplyTurnObserving`（首・表情・視線を 1 つにまとめたもの）へ、beginTurn → speechStarted（1 回だけ）→ speechFinished／cancelTurn の順に知らせる。首と表情は指示を受けるとすぐ始め、speechStarted を待たない。
   - 初期化は `init(reply:speaker:motion:)`。話者は `SentenceSpeechSpeaking` が必須で、旧来の再生 mode はない。
 - **`SentenceReplyPlayback`**: 返答の文字列を文に分けて読み上げに回す。
-  - Hermes の `ReplyDraft` は `MotionReplyGenerator` が転送し、`ProvisionalReplySpeech` が途中の本文を文に分ける。確定した本文だけを返す生成器は `ReplySentenceStreamBuffer` を使う。どちらも `SpeechSentenceChannel` から `speakSentences(prefetch: true)` に渡す。
+  - Hermes の `ReplyDraft` は `MotionReplyGenerator` が転送し、`ProvisionalReplySpeech` が途中の本文と確定した本文を文に分ける。文は `SpeechSentenceChannel` から `speakSentences(prefetch: true)` に渡す。
   - Hermes の途中出力は文末がそろい次第、音声に渡す。最終回答では読み上げ済みの先頭部分を照合して続きを渡す。履歴には Hermes の最終回答を使う。
   - 文ごとに `sentenceStarted` と `sentenceFinished` を出す。全体の `speechFinished` は、生成が終わり、すべての文を読み終えた後に 1 回だけ出す。
 - **Supertonic**: 端末内の読み上げ。
@@ -58,13 +59,15 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 ## 返答と会話の記録（Hermes）
 
 - **`HermesConversationService`**: 通常の返事・会話の続き・履歴の正本を Hermes に置く adapter。返事（`MotionReplyGenerator` の内側）・可否・会話の復旧・履歴画面を 1 つのインスタンスが受け持つ（別々に作ると「新しい会話」を選んでも復旧エラーが残る）。
-  - ターンごとに `HermesConnectionSettings.connection()` を読む。未設定は `.hermesNotConfigured`、401 は `.hermesUnauthorized`。返事・後始末・stop・履歴のどの要求の 401 でも同じ接続の拒否として覚え、その接続では明示の確認のほかは何も送らない（返事・前の会話の復旧・履歴画面は送らずに `.hermesUnauthorized`）。拒否は接続ごとに覚えるので、キーを替えた後に前のキーへ遅れて届いた 401 は前のキーだけを拒否にし、今のキーの記録を変えない（そのターンはそれ以上送らずに終える）。どの要求も出す直前にその要求の接続の拒否を確かめるので、「新しい会話」の後に前の worker へ届いた 401 のあとは、並行する新しい worker も再送・照会・後始末・stop・履歴を送らない（run id と受付の分からない送信の記録は残す）。別のキーを保存すれば次のターンから使う。同じキーは、会話画面の「もう一度確認」（`retryRecovery` → 開始の preflight の最初、同じ世代の中）でだけ `recheckAvailability()` が認証付きの `GET /v1/capabilities` を 1 回送って確かめ直す。確かな 401 と取り消された確認は拒否のまま、届かなかった確認は拒否を外して次のターンの答えに任せる。session・端末の記録・履歴は変えない。
+  - ターンごとに `HermesConnectionSettings.connection()` を読む。未設定は `.hermesNotConfigured`、401 は `.hermesUnauthorized`。返事・後始末・stop・履歴のどの要求の 401 でも同じ接続の拒否として覚え、その接続では明示の確認のほかは何も送らない（返事・前の会話の復旧・履歴画面は送らずに `.hermesUnauthorized`）。拒否は接続ごとに覚えるので、キーを替えた後に前のキーへ遅れて届いた 401 は前のキーだけを拒否にし、今のキーの記録を変えない（そのターンはそれ以上送らずに終える）。どの要求も出す直前にその要求の接続の拒否を確かめるので、「新しい会話」の後に前の worker へ届いた 401 のあとは、並行する新しい worker も再送・照会・後始末・stop・履歴を送らない（run id と受付の分からない送信の記録は残す）。別のキーを保存すれば次のターンから使う。同じキーは、会話画面の「もう一度確認」か、前の返事が保留中の「再試行」で `recheckAvailability()` が認証付きの `GET /v1/capabilities` を 1 回送って確かめ直す。確かな 401 と取り消された確認は拒否のまま、届かなかった確認は拒否を外して次のターンの答えに任せる。session・端末の記録・履歴は変えない。
   - `POST /v1/runs`（明示 session、ターンごとに固定した Idempotency-Key と同じ body で再送。モデルと effort は `runOptions(origin)` をターンの初めに 1 回だけ読んで `HermesReplyOperation` に固定し、`model`・`provider`・`model_options.reasoning` で送る。既定なら body は変えない）→ `GET /v1/runs/{id}` で状態と返事を取得。並行して `GET /v1/runs/{id}/events` を開き、対象 run の終端や承認待ちの通知で次の照会を早める。通知を使えない接続では 0.5 秒間隔で照会する。同じ run の連続した `message.delta` から本文を取り出し、一文ずつ読み上げへ渡す。途中出力を利用できない場合は最終出力を使う（2,000 文字までの最後の文末で切る。今回の発話は 4,000 文字まで）。
   - 送る `input` は発話の文字そのまま。履歴の行も届いた文字のまま表示し、以前の版の聞き返しの記録も展開しない（聞き返しは 2026-11-26 に撤去した）。
   - 取消は端末の世代を先に無効化し、run id が分かれば `POST /v1/runs/{id}/stop`。遅れて届いた結果は採用しない。stop の応答や切断を終了とみなさず、終端を確かめるまで run id を記録に残し、次のターンの前に stop と 1 回の照会で確かめる（ターンは待たせない）。
-  - 端末に残すのは識別子だけ（`HermesSessionRecord`: origin、session id、受付済みの有無、受付が分からない送信、終端未確認の run id、先行送信した写真の結果を履歴から除くための識別子）。会話の本文は保存しない。
+  - 端末に残すのは識別子だけ（`HermesSessionRecord`: origin、session id、受付済みの有無、受付が分からない送信、終端未確認の run id と現会話で受理した run id、先行送信した写真の結果を履歴から除くための識別子）。会話の本文は保存しない。
   - 「新しい会話を始める」は新しい session id へ切り替えるだけ。Hermes 側の削除・忘却や、前の run の停止の成功を意味しない。
-  - installed Hermes で終わらない（unknown の）run は、同じ session の後続を止める。端末は自動で resolve しない。返事の期限切れ（`.replyTimedOut`: 受付の分からない送信のまま、または受け付けられた run が終わらないまま期限を過ぎた）の表示から「新しい会話を始める」で抜ける。通信断や Hermes の 429・503（`.modelUnreachable`）では続けられる会話を捨てさせないので、この出口を出さない。
+  - 会話履歴の圧縮と送信が重なったときは、最新の履歴を取り直す。再度ずれた場合や最新の取得に失敗した場合は、送信せずに「再試行」を表示する。履歴の初回取得が単にオフラインなら、従来どおり会話を継続できる。
+  - Hermes が明示した `unknown` は後続を止める。端末は該当する会話を一時停止する。「再試行」は状態を照会する。実行情報がそろうと「保留を解除…」を選べる。確認後に接続・会話・run・受付 ID・実行世代を照合し、同じ対象だけを `POST /v1/runs/{id}/resolve-unknown` で解除する。受領が不明でも自動再送はしない。GET で終端か明示的な `run_not_found` を確認してから会話履歴を読み直す。入力を送り直すことはない。実行情報が欠ける場合や復旧できない場合は「新しい会話を始める」も使える。
+  - 返事の上限は90秒。送信や状態照会で通信障害が最初の失敗から15秒以上続くと、次の失敗時に接続の案内へ移る。個々の要求にも待ち時間がある。照会成功や本文の進行で計り直す。通信断だけでは対象の run を止めず、受領の有無を記録に残す。時間切れは「新しい会話を始める」からも抜けられる。
   - 通常の返事は 1 run で完了する。先頭の端末操作の行がそろうと、`HermesDeviceActions` が指示を読み取り、`RobotDeviceActionPerformer` がその返事のターンで首振りや表情の変更を始める。撮影指示があれば、取得結果と任意の JPEG 1 枚を同じ session の 2 回目の run に送り、その答えを読み上げる。画像の送信は 1 回目の完了前から始められる。同じ指示を最終出力でも受けた場合は実行済みの操作を引き継ぐ。再送には同じ入力とキーを使い、撮影を繰り返さない。
 - **`HermesConnectionSettings`**: 接続先は https の root だけ（userinfo・path・query・fragment・IPv6 リテラルは拒否、scheme と host は小文字、443 は省く）を UserDefaults、API キーは Keychain（service `com.kamby.CatRobot.hermes`、account = origin）に置く。保存は「確かめる → キーをその origin へ → URL」の順で、キーを保存できなければ前の設定を残す。別の origin へ前のキーを送らない。通信は `HermesURLSessionTransport`（OS 標準の証明書の確認、redirect を追わない、cookie と cache なし）。
   - `models`（`HermesModelSettings`）: 設定の「返答モデル」で選ぶモデルと effort。候補は `HermesRunClient.modelCatalog`（`GET /api/model/options?include_unconfigured=false`、明示の再取得だけ `refresh=true`。ほかの一覧には切り替えない）を、返事と同じ transport で読む（`ConversationComposition.live` が共有する）。未認証の行・`unavailable_models`・空の行は除き、既定の行は `is_current` か `aliases` で解く（custom provider の `custom:<key>`）。effort は Hermes の標準の段階とオフで、`capabilities[model].reasoning == false` なら出さず、`can_disable_reasoning == false` ならオフを出さない（Hermes はモデルごとの段階を返さない）。選択は origin ごとに UserDefaults（`hermesRunOptions.<origin>`）。接続先かキーを保存・削除したら前の候補と読み込み中の結果を捨てる。通常取得の候補に無いモデルは保持し、手動で再取得した候補にも無いモデルは既定に戻し、401 を受けた接続は明示の再取得かキーの変更まで自動で読み直さない（会話の拒否の記録には触れない）。

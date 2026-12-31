@@ -2,18 +2,17 @@ import XCTest
 @testable import CatRobot
 
 final class ReplySentenceBufferTests: XCTestCase {
-    func testPreparationCandidatesRequireAProtectedCompleteEndingAtSnapshotEnd() throws {
-        let cases: [(String, String?)] = [
-            ("はい。", "はい。"), ("「はい。」", "「はい。」"),
-            ("はい！？", "はい！？"), ("はい。 \n", "はい。 \n"),
-            ("途中", nil), ("「閉じない。", nil),
-            ("https://example.test/?q=a!", nil), ("`コード。", nil),
-            (#"はい。""#, nil), ("はい。次", nil)
+    func testCompleteSentenceAtSnapshotEndRequiresAProtectedEnding() throws {
+        let cases: [(String, Bool)] = [
+            ("はい。", true), ("「はい。」", true), ("はい！？", true), ("はい。 \n", true),
+            ("途中", false), ("「閉じない。", false),
+            ("https://example.test/?q=a!", false), ("`コード。", false),
+            (#"はい。""#, false), ("はい。次", false)
         ]
         for (snapshot, expected) in cases {
             var parser = ReplySentenceBuffer()
             _ = try parser.receive(snapshot)
-            XCTAssertEqual(parser.preparationCandidate, expected, snapshot)
+            XCTAssertEqual(parser.endsWithCompleteSentence, expected, snapshot)
         }
     }
 

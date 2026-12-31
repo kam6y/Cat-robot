@@ -78,3 +78,20 @@ struct ConversationDependencies: Sendable {
         self.serviceTeardown = serviceTeardown
     }
 }
+
+extension ConversationDependencies {
+    /// Voice and text share this gate. Join both tasks before failure guidance may use the speaker.
+    func prepareReply() async throws -> ConversationMemoryState {
+        let availability = await modelAvailability.availability()
+        try Task.checkCancellation()
+        guard availability == .available else {
+            throw ConversationServiceError.modelUnavailable(availability)
+        }
+        async let voice: Void = speaker.prepare()
+        try await memory.prepareMemory()
+        try Task.checkCancellation()
+        try await voice
+        try Task.checkCancellation()
+        return await memory.memoryState()
+    }
+}

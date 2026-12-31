@@ -429,6 +429,7 @@ actor FakeReplyService: ReplyGenerating {
     }
 
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
+        ReplyInputContext.submission?.markSent()
         prompts.append(utterance)
         log.append(.generateReply(utterance))
         let pair = AsyncThrowingStream<String, Error>.makeStream()

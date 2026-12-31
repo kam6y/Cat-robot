@@ -257,7 +257,13 @@ struct ConversationView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(message).fixedSize(horizontal: false, vertical: true)
                     Button("再試行", action: actions.retryMemory)
+                        .disabled(state.isSpeakingFailureGuidance)
                         .buttonStyle(.bordered).frame(minHeight: 44)
+                    if case .interrupted(let id?) = state.memoryState {
+                        Button("保留を解除…") { actions.requestResolution(id) }
+                            .disabled(state.isSleeping || state.isSpeakingFailureGuidance)
+                            .buttonStyle(.bordered).frame(minHeight: 44)
+                    }
                     Button("新しい会話を始める", action: actions.startNewConversation)
                         .disabled(state.isSleeping)
                         .buttonStyle(.bordered).frame(minHeight: 44)

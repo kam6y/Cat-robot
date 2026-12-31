@@ -107,7 +107,7 @@ private extension VolumeRequest {
 extension HermesDeviceActions: Equatable {}
 extension HermesDeviceActions.Movement: Equatable {
     var request: RobotMotionRequest? {
-        RobotMotionRequest(gestureName: gesture, intensityName: intensity, repeats: repeats, startsBeforeSpeech: true)
+        RobotMotionRequest(gestureName: gesture, intensityName: intensity, repeats: repeats)
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -119,7 +119,7 @@ extension HermesDeviceActions.Movement: Equatable {
 }
 extension HermesDeviceActions.Expression: Equatable {
     var request: FaceExpressionRequest {
-        FaceExpressionRequest(expression: .normalized(expression), holdSeconds: holdSeconds ?? 3, startsBeforeSpeech: true)
+        FaceExpressionRequest(expression: .normalized(expression), holdSeconds: holdSeconds ?? 3)
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.request == rhs.request }

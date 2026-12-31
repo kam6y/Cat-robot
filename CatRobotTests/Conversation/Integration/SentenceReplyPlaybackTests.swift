@@ -92,127 +92,11 @@ final class SentenceReplyPlaybackTests: XCTestCase {
         XCTAssertEqual(allInputs, expected)
     }
 
-    func testFirstSentenceSynthesisStartsBeforeGenerationCompletesButPlaybackWaitsForConfirmation() async throws {
-        let synthesisStarted = expectation(description: "Prepare the completed first sentence while generation remains open")
-        let reply = ControlledReply()
-        let player = TestPCMPlayer()
-        let inputs = SynthesisInputs()
-        let sink = RecordingReplyTraceSink()
-        let trace = ReplyTrace(sink: sink, now: { ProcessInfo.processInfo.systemUptime })
-        let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 },
-            synthesize: { text, _ in
-                await inputs.record(text)
-                synthesisStarted.fulfill()
-                return SpeechPCM(samples: [0.25], sampleRate: 24_000)
-            })
-        let sut = ReplyPlaybackCoordinator(reply: reply, speaker: speaker)
-        let run = Task { try await sut.run(prompt: "挨拶して", trace: trace, onUpdate: { _ in }) }
-        await reply.waitUntilRequested()
-        await reply.yield("こんにちは。")
-        await fulfillment(of: [synthesisStarted], timeout: 0.5)
-        XCTAssertEqual(player.playCount, 0, "Preparation must not make unconfirmed text audible")
-        await reply.finish()
-        let response = try await run.value
-        let synthesized = await inputs.inputs
-        XCTAssertEqual(response, "こんにちは。")
-        XCTAssertEqual(synthesized, ["こんにちは。"], "A matching prepared sentence must not be synthesized again")
-        XCTAssertEqual(player.playCount, 1)
-        XCTAssertEqual(sink.events.filter { $0.point == .preparationUsed }.count, 1)
-        XCTAssertFalse(sink.events.contains { $0.point == .preparationDiscarded })
-        XCTAssertFalse(sink.events.contains { $0.point == .synthesisStarted && $0.sentenceOrdinal == 0 })
-        let committedAt = try XCTUnwrap(sink.events.first { $0.point == .speechEnqueued }?.at)
-        let startedAt = try XCTUnwrap(sink.events.first { $0.point == .speechStarted }?.at)
-        XCTAssertGreaterThanOrEqual(startedAt, committedAt)
-    }
-
-    func testFirstPreparationReusesTrimmedInputButAuditsConfirmedOriginal() async throws {
-        let synthesisStarted = expectation(description: "Prepare before trailing whitespace arrives")
-        let reply = ControlledReply()
-        let player = TestPCMPlayer()
-        let inputs = SynthesisInputs()
-        var originals: [String] = []
-        let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 },
-            synthesize: { text, _ in
-                await inputs.record(text)
-                synthesisStarted.fulfill()
-                return SpeechPCM(samples: [0.25], sampleRate: 24_000)
-            })
-        speaker.onInput = { original, _ in originals.append(original) }
-        let sut = ReplyPlaybackCoordinator(reply: reply, speaker: speaker)
-        let run = Task { try await sut.run(prompt: "挨拶して", trace: nil, onUpdate: { _ in }) }
-        await reply.waitUntilRequested()
-        await reply.yield("こんにちは。")
-        await fulfillment(of: [synthesisStarted], timeout: 0.5)
-        XCTAssertTrue(originals.isEmpty, "Unconfirmed preparation is not a committed speech input")
-        await reply.yield("こんにちは。 \n")
-        await reply.finish()
-        let response = try await run.value
-        let synthesized = await inputs.inputs
-        XCTAssertEqual(response, "こんにちは。 \n")
-        XCTAssertEqual(originals, ["こんにちは。 \n"])
-        XCTAssertEqual(synthesized, ["こんにちは。"])
-        XCTAssertEqual(player.playCount, 1)
-    }
-
-    func testChangedCandidateCancelsAndDrainsBeforeSynthesisOfConfirmedText() async throws {
-        let started = expectation(description: "Candidate inference entered")
-        let cancelled = expectation(description: "Changed candidate is cancelled before it finishes")
+    func testCancellationWaitsForInferenceAndNeverPlaysItsPCM() async throws {
+        let started = expectation(description: "Inference entered")
+        let cancelled = expectation(description: "Cancellation reaches the synthesis task")
         let gate = ConversationTestGate()
-        let synthesis = PreparationSynthesisProbe(started: started, cancelled: cancelled, gate: gate)
-        let reply = ControlledReply()
-        let player = TestPCMPlayer()
-        var audited: [String] = []
-        let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 },
-            synthesize: { try await synthesis.make($0, voice: $1) })
-        speaker.onInput = { original, _ in audited.append(original) }
-        let sut = ReplyPlaybackCoordinator(reply: reply, speaker: speaker)
-        let run = Task { try await sut.run(prompt: "質問", trace: nil, onUpdate: { _ in }) }
-        await reply.waitUntilRequested()
-        await reply.yield("仮の文。")
-        await fulfillment(of: [started], timeout: 0.5)
-        await reply.yield("確定した別の文。")
-        await reply.finish()
-        await fulfillment(of: [cancelled], timeout: 0.5)
-        let beforeDrain = await synthesis.inputs
-        XCTAssertEqual(beforeDrain, ["仮の文。"], "Final synthesis cannot overlap an uncooperative candidate")
-        XCTAssertEqual(player.playCount, 0)
-        await gate.open()
-        let response = try await run.value
-        let actual = await synthesis.inputs
-        let maximumConcurrent = await synthesis.maximumConcurrent
-        XCTAssertEqual(response, "確定した別の文。")
-        XCTAssertEqual(actual, ["仮の文。", "確定した別の文。"])
-        XCTAssertEqual(audited, ["確定した別の文。"])
-        XCTAssertEqual(maximumConcurrent, 1)
-        XCTAssertEqual(player.playCount, 1)
-    }
-
-    func testUnusedCandidateFailureDoesNotFailDifferentConfirmedSentence() async throws {
-        let started = expectation(description: "Candidate fails while generation stays open")
-        let synthesis = PreparationSynthesisProbe(started: started, failFirst: true)
-        let reply = ControlledReply()
-        let player = TestPCMPlayer()
-        let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 },
-            synthesize: { try await synthesis.make($0, voice: $1) })
-        let sut = ReplyPlaybackCoordinator(reply: reply, speaker: speaker)
-        let run = Task { try await sut.run(prompt: "質問", trace: nil, onUpdate: { _ in }) }
-        await reply.waitUntilRequested()
-        await reply.yield("仮の文。")
-        await fulfillment(of: [started], timeout: 0.5)
-        await reply.yield("別の確定文。")
-        await reply.finish()
-        let response = try await run.value
-        let actual = await synthesis.inputs
-        XCTAssertEqual(response, "別の確定文。")
-        XCTAssertEqual(actual, ["仮の文。", "別の確定文。"])
-        XCTAssertEqual(player.playCount, 1)
-    }
-
-    func testCancellationWaitsForCandidateInferenceAndNeverPlaysItsPCM() async throws {
-        let started = expectation(description: "Candidate inference entered")
-        let cancelled = expectation(description: "Cancellation reaches owned candidate task")
-        let gate = ConversationTestGate()
-        let synthesis = PreparationSynthesisProbe(started: started, cancelled: cancelled, gate: gate)
+        let synthesis = SynthesisProbe(started: started, cancelled: cancelled, gate: gate)
         let reply = ControlledReply()
         let player = TestPCMPlayer()
         let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 },
@@ -241,61 +125,14 @@ final class SentenceReplyPlaybackTests: XCTestCase {
         let actual = await synthesis.inputs
         XCTAssertEqual(nextResponse, "新しい返答。")
         XCTAssertEqual(actual, ["まだ確定していない文。", "新しい返答。"])
-        XCTAssertEqual(player.playCount, 1, "The next turn cannot play the cancelled candidate")
+        XCTAssertEqual(player.playCount, 1, "The next turn cannot play the cancelled sentence")
     }
 
-    func testConfirmedOutputLimitIsCheckedBeforeTrimmingOnPreparationHit() async throws {
-        let started = expectation(description: "Valid candidate is prepared")
-        let reply = ControlledReply()
-        let player = TestPCMPlayer()
-        let inputs = SynthesisInputs()
-        let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { original in
-            original.hasSuffix(" ") ? String(repeating: " ", count: 2_000) + "ハイ。" : "ハイ。"
-        }, voice: { .f1 }, synthesize: { text, _ in
-            await inputs.record(text)
-            started.fulfill()
-            return SpeechPCM(samples: [1], sampleRate: 24_000)
-        })
-        let sut = ReplyPlaybackCoordinator(reply: reply, speaker: speaker)
-        let run = Task { try await sut.run(prompt: "質問", trace: nil, onUpdate: { _ in }) }
-        await reply.waitUntilRequested()
-        await reply.yield("はい。")
-        await fulfillment(of: [started], timeout: 0.5)
-        await reply.yield("はい。 ")
-        await reply.finish()
-        do { _ = try await run.value; XCTFail("Confirmed normalization must not bypass the output limit") }
-        catch { XCTAssertEqual(error as? ConversationServiceError, .speechSynthesisFailed) }
-        let actual = await inputs.inputs
-        XCTAssertEqual(actual, ["ハイ。"])
-        XCTAssertEqual(player.playCount, 0)
-    }
-
-    func testGenerationFailureDiscardsReadyUnconfirmedPCMAndPreservesError() async throws {
-        let started = expectation(description: "Candidate is synthesized before upstream fails")
-        let reply = ControlledReply()
-        let player = TestPCMPlayer()
-        var audited: [String] = []
-        let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 }, synthesize: { _, _ in
-            started.fulfill()
-            return SpeechPCM(samples: [1], sampleRate: 24_000)
-        })
-        speaker.onInput = { original, _ in audited.append(original) }
-        let sut = ReplyPlaybackCoordinator(reply: reply, speaker: speaker)
-        let run = Task { try await sut.run(prompt: "質問", trace: nil, onUpdate: { _ in }) }
-        await reply.waitUntilRequested()
-        await reply.yield("未確定の返答。")
-        await fulfillment(of: [started], timeout: 0.5)
-        await reply.finish(throwing: ConversationServiceError.modelGenerationFailed)
-        do { _ = try await run.value; XCTFail("Expected upstream failure") }
-        catch { XCTAssertEqual(error as? ConversationServiceError, .modelGenerationFailed) }
-        XCTAssertTrue(audited.isEmpty)
-        XCTAssertEqual(player.playCount, 0)
-    }
-
-    func testUnstableOrProtectedIncompletePrefixDoesNotStartPreparation() async throws {
-        for (text, stable) in [("仮の返答。", false), ("「閉じない引用。", true),
+    /// 引用・URL・コードの途中は文の終わりとみなさない。確定した本文だけの返事は、確定するまで読まない。
+    func testConfirmedOnlyOrProtectedIncompleteTextWaitsForTheFinalAnswer() async throws {
+        for (text, drafts) in [("仮の返答。", false), ("「閉じない引用。", true),
                                ("https://example.test/?q=a!", true), ("`閉じないコード。", true)] {
-            let reply = ControlledReply(stablePrefix: stable)
+            let reply = ControlledReply(sendsDrafts: drafts)
             let player = TestPCMPlayer()
             let inputs = SynthesisInputs()
             let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 }, synthesize: { text, _ in
@@ -308,7 +145,7 @@ final class SentenceReplyPlaybackTests: XCTestCase {
             await reply.waitUntilRequested()
             await reply.yield(text)
             await updates.waitForCaption(text)
-            try await Task.sleep(for: SentenceReplyPlayback.preparationStableDelay * 2)
+            await robotDrain()
             let before = await inputs.inputs
             XCTAssertTrue(before.isEmpty, text)
             await reply.finish()
@@ -407,7 +244,9 @@ final class SentenceReplyPlaybackTests: XCTestCase {
             await reply.yield("最初。未確定の末尾")
             await fulfillment(of: [firstFinished], timeout: 1)
             if failure == .inputTooLong {
+                // 長すぎる確定前の本文は無視し、確定した本文が長すぎれば失敗する。
                 await reply.yield("最初。" + String(repeating: "未", count: 2001))
+                await reply.finish()
             } else {
                 await reply.finish(throwing: failure)
             }
@@ -441,8 +280,8 @@ final class SentenceReplyPlaybackTests: XCTestCase {
         XCTAssertEqual(failureBeforeCleanup, .modelGenerationFailed)
         XCTAssertEqual(player.played.count, 1)
     }
-    func testUnstableReplyWaitsForFinalAndReturnsTheOriginalText() async throws {
-        let reply = ControlledReply(stablePrefix: false)
+    func testConfirmedOnlyReplyWaitsForFinalAndReturnsTheOriginalText() async throws {
+        let reply = ControlledReply(sendsDrafts: false)
         let player = ControlledPCMPlayer()
         let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 }, synthesize: { _, _ in SpeechPCM(samples: [1], sampleRate: 24_000) })
         let sut = ReplyPlaybackCoordinator(reply: reply, speaker: speaker)
@@ -607,36 +446,27 @@ final class SentenceReplyPlaybackTests: XCTestCase {
     }
 }
 
-/// Only the external synthesis boundary is controlled; parsing, transport,
-/// ownership, validation and playback selection are the real product pipeline.
-private actor PreparationSynthesisProbe {
+/// 最初の合成だけを止める。取消は届くが、止まっている推論は gate が開くまで終わらない。
+private actor SynthesisProbe {
     let started: XCTestExpectation
-    let cancelled: XCTestExpectation?
-    let gate: ConversationTestGate?
-    let failFirst: Bool
+    let cancelled: XCTestExpectation
+    let gate: ConversationTestGate
     private(set) var inputs: [String] = []
-    private var active = 0
-    private(set) var maximumConcurrent = 0
 
-    init(started: XCTestExpectation, cancelled: XCTestExpectation? = nil,
-         gate: ConversationTestGate? = nil, failFirst: Bool = false) {
-        self.started = started; self.cancelled = cancelled; self.gate = gate; self.failFirst = failFirst
+    init(started: XCTestExpectation, cancelled: XCTestExpectation, gate: ConversationTestGate) {
+        self.started = started; self.cancelled = cancelled; self.gate = gate
     }
 
     func make(_ text: String, voice: SpeechVoicePreset) async throws -> SpeechPCM {
         let index = inputs.count
         inputs.append(text)
-        active += 1
-        maximumConcurrent = max(maximumConcurrent, active)
-        defer { active -= 1 }
         if index == 0 {
             started.fulfill()
             let cancellation = cancelled
             await withTaskCancellationHandler {
-                await gate?.wait()
-            } onCancel: { cancellation?.fulfill() }
+                await gate.wait()
+            } onCancel: { cancellation.fulfill() }
             try Task.checkCancellation()
-            if failFirst { throw SupertonicError.inferenceFailed }
         }
         return SpeechPCM(samples: [Float(index + 1)], sampleRate: 24_000)
     }

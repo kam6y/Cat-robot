@@ -10,7 +10,6 @@ struct RobotMotionRequest: Equatable, Sendable {
     let gesture: RobotGesture
     let intensity: RobotIntensity
     let repeats: Int
-    var startsBeforeSpeech = false
 
     var effectiveRepeats: Int {
         gesture == .center || gesture == .lookAtUser ? 1 : repeats
@@ -30,11 +29,11 @@ struct RobotMotionRequest: Equatable, Sendable {
 }
 
 extension RobotMotionRequest {
-    init?(gestureName: String, intensityName: String, repeats: Int?, startsBeforeSpeech: Bool) {
+    init?(gestureName: String, intensityName: String, repeats: Int?) {
         guard let gesture = RobotGesture(rawValue: gestureName.lowercased()),
               let intensity = RobotIntensity(rawValue: intensityName.lowercased()),
               (1...3).contains(repeats ?? 1) else { return nil }
-        self.init(gesture: gesture, intensity: intensity, repeats: repeats ?? 1, startsBeforeSpeech: startsBeforeSpeech)
+        self.init(gesture: gesture, intensity: intensity, repeats: repeats ?? 1)
     }
 }
 

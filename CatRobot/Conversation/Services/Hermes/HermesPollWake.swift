@@ -5,7 +5,18 @@ import Foundation
 final class HermesPollWake: @unchecked Sendable {
     private let lock = NSLock()
     private var pending = false
+    private var progress = false
     private var current: HermesFirstResult?
+
+    // Text can still be arriving over SSE while repeated status reads fail.
+    func recordProgress() { lock.withLock { progress = true } }
+
+    func takeProgress() -> Bool {
+        lock.withLock {
+            defer { progress = false }
+            return progress
+        }
+    }
 
     func fire() {
         let waiting = lock.withLock { () -> HermesFirstResult? in

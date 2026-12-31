@@ -3,7 +3,8 @@ import Foundation
 /// Splits at most once. The emitted prefix is immutable; the remaining text may change.
 struct ReplySentenceBuffer {
     private var sent: String?
-    private(set) var preparationCandidate: String?
+    /// The latest snapshot ends with a complete sentence. A later snapshot may still append closing marks to it.
+    private(set) var endsWithCompleteSentence = false
     private static let endings: Set<Character> = ["。", "！", "？", "!", "?"]
     private static let pairs: [Character: Character] = ["「": "」", "『": "』", "（": "）", "(": ")", "“": "”", "\"": "\""]
     // Matching ASCII closing quotes are consumed by the stack before a split
@@ -12,7 +13,7 @@ struct ReplySentenceBuffer {
     static let comparisonEdgeMarks = endings.union(pairs.values).union(["、", ",", "…"])
 
     mutating func receive(_ snapshot: String) throws -> String? {
-        preparationCandidate = nil
+        endsWithCompleteSentence = false
         if let sent {
             guard snapshot.hasPrefix(sent) else { throw ConversationServiceError.modelGenerationFailed }
             return nil
@@ -91,12 +92,23 @@ struct ReplySentenceBuffer {
                 candidate = nil
             }
         }
-        // This is only a preparation hint: a later snapshot may still extend
-        // punctuation or revise unsent text. The committed prefix stays unchanged.
-        if let ready, ready == snapshot.endIndex {
-            preparationCandidate = snapshot
-        }
+        endsWithCompleteSentence = ready == snapshot.endIndex
         return nil
+    }
+
+    /// Splits a complete reply. The remaining text is its own sentence even without an ending mark.
+    static func sentences(in text: String) throws -> [String] {
+        guard text.count <= 2000 else { throw ConversationServiceError.inputTooLong }
+        var output: [String] = []
+        var pending = text
+        while true {
+            var parser = ReplySentenceBuffer()
+            guard let first = try parser.receive(pending) else { break }
+            output.append(first)
+            pending.removeFirst(first.count)
+        }
+        if pending.contains(where: isContent) { output.append(pending) }
+        return output
     }
 
     static func isContent(_ character: Character) -> Bool {

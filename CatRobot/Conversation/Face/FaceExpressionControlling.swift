@@ -3,10 +3,8 @@ import Foundation
 struct FaceExpressionRequest: Equatable, Sendable {
     let expression: FaceExpression
     let holdSeconds: Int
-    let startsBeforeSpeech: Bool
 
-    init(expression: FaceExpression, holdSeconds: Int = 3, startsBeforeSpeech: Bool = false) {
-        self.startsBeforeSpeech = startsBeforeSpeech
+    init(expression: FaceExpression, holdSeconds: Int = 3) {
         self.expression = expression
         self.holdSeconds = min(10, max(1, holdSeconds))
     }

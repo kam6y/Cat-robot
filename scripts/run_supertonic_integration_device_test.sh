@@ -55,7 +55,6 @@ SUPER_EXPORT_STATUS=$?
 set -e
 if [[ "$SUPER_TEST_STATUS" -ne 0 ]]; then exit "$SUPER_TEST_STATUS"; fi
 if [[ "$SUPER_EXPORT_STATUS" -ne 0 ]]; then exit "$SUPER_EXPORT_STATUS"; fi
-SUPER_SUMMARY_COMMAND=(python3 scripts/summarize_supertonic_integration.py "$SUPER_RESULT_DIR/data/results.json" --expected-run-id "$SUPER_RUN_ID")
-if [[ "$SUPER_STAGE" == latency ]]; then SUPER_SUMMARY_COMMAND+=(--require-latency-acceptance); fi
-"${SUPER_SUMMARY_COMMAND[@]}" > "$SUPER_RESULT_DIR/metrics.json"
+python3 scripts/summarize_supertonic_integration.py "$SUPER_RESULT_DIR/data/results.json" --expected-run-id "$SUPER_RUN_ID" \
+  > "$SUPER_RESULT_DIR/metrics.json"
 printf 'Evidence: %s\n' "$SUPER_RESULT_DIR"

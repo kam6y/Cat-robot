@@ -1,6 +1,5 @@
 import Foundation
 import Observation
-import os
 
 struct ConversationOperationOwnership {
     private(set) var activeID: UInt64?
@@ -35,37 +34,9 @@ final class ConversationViewModel {
         let closing: Task<Void, Never>?
     }
 
-    /// 失敗の起点が資源をどこまで進めていたか（所有者の種類は ConversationTurnOwner が持つ）。
-    /// turn: audio session は有効。preflight: 開始前で、有効化と認識の準備をどこまで試みたか。
-    private enum FailureOrigin {
-        case turn(stopRecognizer: Bool)
-        case preflight(audioActivationAttempted: Bool, recognizerAttempted: Bool)
-    }
-
-    /// 失敗の終わりに反映する結果。
-    private enum FailureOutcome {
-        case publish(ConversationServiceError, includesTypedFallback: Bool = false)
-        case memoryPaused(ConversationMemoryState)
-
-        var spokenGuidance: String? {
-            switch self {
-            case .publish(let error, _): error.spokenGuidance
-            case .memoryPaused: ConversationFailureGuidance.memory
-            }
-        }
-
-        /// ログ用の種類名（case 名だけ）。判定には使わない。
-        var logKind: String {
-            switch self {
-            case .publish(let error, _):
-                String(String(describing: error).prefix { $0 != "(" })
-            case .memoryPaused:
-                "memory"
-            }
-        }
-    }
-
-    private static let guidanceLogger = Logger(subsystem: "com.kamby.CatRobot", category: "ConversationFailureGuidance")
+    private typealias FailureOrigin = ConversationFailurePlayback.Origin
+    private typealias FailureOutcome = ConversationFailurePlayback.Outcome
+    private let failurePlayback = ConversationFailurePlayback()
 
     private let dependencies: ConversationDependencies
     private let replyPlayback: ReplyPlaybackCoordinator
@@ -101,7 +72,6 @@ final class ConversationViewModel {
     @ObservationIgnored private var turnTask: Task<Void, Never>?
     @ObservationIgnored private var lifecycleTransitionTask: Task<Void, Never>?
     @ObservationIgnored private var failureCleanupTask: Task<Void, Never>?
-    @ObservationIgnored private var failureSpeechTask: Task<Void, Never>?
     @ObservationIgnored private var audioEventTask: Task<Void, Never>?
     @ObservationIgnored private var shutdownTask: Task<Void, Never>?
 
@@ -143,7 +113,7 @@ final class ConversationViewModel {
     /// rechecksAvailability は「もう一度確認」の操作だけが true にする（使えなかった会話モデルを開始の中で 1 回確かめ直す）。
     func startConversation(rechecksAvailability: Bool = false) async {
         guard !isShutdown, !isShuttingDown, !memoryActionInProgress,
-              !viewState.memoryPresentation.blocksConversation else { return }
+              !viewState.memoryState.blocksConversation else { return }
         ensureMemoryEventConsumer()
         ensureAudioEventConsumer()
 
@@ -222,7 +192,9 @@ final class ConversationViewModel {
         viewState.showsTypedInput = false
     }
 
+    @ObservationIgnored private var editRevision = 0
     func updateTypedText(_ text: String) {
+        editRevision &+= 1
         viewState.typedText = text
     }
 
@@ -243,7 +215,7 @@ final class ConversationViewModel {
             lifecycleGeneration &+= 1
             let generation = lifecycleGeneration
             activeTurnID = nil
-            failureSpeechTask?.cancel()
+            failurePlayback.cancelSpeech()
             await dependencies.speaker.stop()
             guard actionIntentCounter == intent else { return }
             await failureCleanupTask.value
@@ -256,7 +228,7 @@ final class ConversationViewModel {
             }
             // 受理済みの置き換えは phase（.speaking のまま）を見ない。
             guard !isShutdown, !isShuttingDown, !memoryActionInProgress, !viewState.isSleeping,
-                  !viewState.memoryPresentation.blocksConversation else { return }
+                  !viewState.memoryState.blocksConversation else { return }
         } else {
             if let failureCleanupTask {
                 guard await awaitTaskKeepingIntent(failureCleanupTask),
@@ -295,7 +267,7 @@ final class ConversationViewModel {
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
             await self.performTypedTurn(
-                submitted,
+                text,
                 shouldResumeVoice: shouldResumeVoice,
                 inheritsAudioSession: inheritsAudioSession,
                 generation: generation,
@@ -462,12 +434,37 @@ final class ConversationViewModel {
         viewState.memoryNotice = nil
     }
 
-    func retryMemoryOperation() async {
+    func retryMemoryOperation(confirming id: UUID? = nil) async {
         guard !memoryActionInProgress, !isShutdown, !isShuttingDown else { return }
         memoryActionInProgress = true
         defer { memoryActionInProgress = false }
-        do { try await dependencies.memory.retryMemoryOperation() } catch {}
+        if let failureCleanupTask { await failureCleanupTask.value }
+        guard !Task.isCancelled, !isShutdown, !isShuttingDown else { return }
+        let wasBlocked = viewState.memoryState.blocksConversation
+        do {
+            if let id {
+                guard !viewState.isSleeping, viewState.memoryState == .interrupted(resolutionID: id) else { return }
+                try await dependencies.memory.resolveInterruptedRun(id)
+            } else {
+                if case .interrupted = viewState.memoryState,
+                   await dependencies.modelAvailability.availability() == .hermesUnauthorized {
+                    await dependencies.modelAvailability.recheckAvailability()
+                    try Task.checkCancellation()
+                }
+                try await dependencies.memory.retryMemoryOperation()
+            }
+        } catch is CancellationError { return }
+        catch ConversationServiceError.modelUnavailable(.hermesUnauthorized) {
+            showNotice("Hermesの設定で接続先とAPIキーを確認してください")
+        } catch {
+            if await dependencies.memory.memoryState() != .restoreFailed {
+                showNotice("状態を確認できませんでした。接続を確認して再試行してください")
+            }
+        }
         viewState.memoryState = await dependencies.memory.memoryState()
+        if wasBlocked && viewState.memoryState == .ready && viewState.phase == .paused {
+            viewState.isAwaitingTapToResume = true
+        }
     }
 
     private func ensureAudioEventConsumer() {
@@ -480,6 +477,13 @@ final class ConversationViewModel {
                 await self.handleAudioSessionEvent(event)
             }
         }
+    }
+
+    private func prepareReply(owner: ConversationTurnOwner) async throws -> Bool {
+        let state = try await dependencies.prepareReply()
+        guard isActiveOwner(owner), !Task.isCancelled else { return false }
+        viewState.memoryState = state
+        return true
     }
 
     private func performVoicePreflight(generation: UInt64, rechecksAvailability: Bool) async {
@@ -507,21 +511,7 @@ final class ConversationViewModel {
             }
             microphoneWasAllowed = true
 
-            let availability = await dependencies.modelAvailability.availability()
-            guard isCurrent(generation) else { return }
-            guard availability == .available else {
-                await finishFailure(.publish(.modelUnavailable(availability)),
-                                    origin: .preflight(audioActivationAttempted: false, recognizerAttempted: false),
-                                    owner: owner)
-                return
-            }
-
-            try await dependencies.memory.prepareMemory()
-            guard isCurrent(generation) else { return }
-            viewState.memoryState = await dependencies.memory.memoryState()
-            guard isCurrent(generation) else { return }
-            try await dependencies.speaker.prepare()
-            guard isCurrent(generation) else { return }
+            guard try await prepareReply(owner: owner) else { return }
             audioActivationAttempted = true
             try await dependencies.audioSession.activate()
             guard isCurrent(generation) else { return }
@@ -545,7 +535,7 @@ final class ConversationViewModel {
     }
 
     private func performTypedTurn(
-        _ submitted: String,
+        _ draft: String,
         shouldResumeVoice: Bool,
         inheritsAudioSession: Bool,
         generation: UInt64,
@@ -573,43 +563,31 @@ final class ConversationViewModel {
         guard isActiveOwner(owner),
               !Task.isCancelled else { return }
         viewState.provisionalTranscript = ""
-        if viewState.typedText == submitted {
-            viewState.typedText = ""
-        }
+        let submitted = draft.trimmingCharacters(in: .whitespacesAndNewlines)
 
         // 開始前の失敗は、audio session をどこまで試みたかを失敗の操作に渡す（試みた以上は解除する）。
         // 音声から引き継いだ audio session は最初から「試みた」扱い。
         var audioActivationAttempted = inheritsAudioSession
         do {
-            let availability = await dependencies.modelAvailability.availability()
-            guard isActiveOwner(owner),
-                  !Task.isCancelled else { return }
-            guard availability == .available else {
-                await finishFailure(
-                    .publish(.modelUnavailable(availability), includesTypedFallback: true),
-                    origin: .preflight(audioActivationAttempted: audioActivationAttempted, recognizerAttempted: false),
-                    owner: owner
-                )
-                return
-            }
-
-            try await dependencies.memory.prepareMemory()
-            guard isActiveOwner(owner), !Task.isCancelled else { return }
-            viewState.memoryState = await dependencies.memory.memoryState()
-            guard isActiveOwner(owner), !Task.isCancelled else { return }
-            try await dependencies.speaker.prepare()
-            guard isActiveOwner(owner),
-                  !Task.isCancelled else { return }
+            try ConversationInput.validate(submitted)
+            guard try await prepareReply(owner: owner) else { return }
             audioActivationAttempted = true
             try await dependencies.audioSession.activate()
             guard isActiveOwner(owner),
                   !Task.isCancelled else { return }
-            await generateReply(
-                to: submitted,
-                source: .typed(resumeVoice: shouldResumeVoice),
-                generation: generation,
-                turnID: turnID
-            )
+            // A retry without editing must also invalidate the previous attempt's callbacks.
+            editRevision &+= 1
+            let revision = editRevision
+            let matches = viewState.typedText == draft
+            let submission = TypedSubmission { [weak self] sent in
+                guard let self, matches, self.editRevision == revision else { return }
+                self.viewState.typedText = sent ? "" : draft
+            }
+            defer { submission.refresh() }
+            await ReplyInputContext.$submission.withValue(submission) {
+                await generateReply(to: submitted, source: .typed(resumeVoice: shouldResumeVoice),
+                                    generation: generation, turnID: turnID)
+            }
         } catch {
             guard isActiveOwner(owner), !Task.isCancelled else { return }
             let origin = FailureOrigin.preflight(audioActivationAttempted: audioActivationAttempted,
@@ -955,6 +933,12 @@ final class ConversationViewModel {
             }
         } catch {
             guard ownsReply(self), !Task.isCancelled else { return }
+            if error is ConversationMemoryError {
+                let state = await dependencies.memory.memoryState()
+                guard ownsReply(self), !Task.isCancelled else { return }
+                await finishFailure(.memoryPaused(state), origin: .turn(stopRecognizer: false), owner: owner)
+                return
+            }
             await finishReplyFailure(error, owner: owner)
             return
         }
@@ -1056,7 +1040,7 @@ final class ConversationViewModel {
 
     /// 失敗終了の唯一の入口。音声ターン・聞き取り・文字入力・開始前（可否確認・記憶・認識の準備と開始）のすべてがここを通る。
     /// 同期部（所有者の確定、聞く意図の解除、pending / engagement の解除、segmentation の取消、failureID の確保）を済ませ、
-    /// 手順 2〜6 を 1 つの Task にして failureCleanupTask に登録してから待つ。最初の await より前に登録する。
+    /// 後始末を 1 つの Task にして failureCleanupTask に登録してから待つ。最初の await より前に登録する。
     private func finishFailure(
         _ outcome: FailureOutcome,
         origin: FailureOrigin,
@@ -1082,10 +1066,6 @@ final class ConversationViewModel {
         await cleanup.value
     }
 
-    /// failureCleanupTask の中身。所有確認は全起点で isActiveOwner を使う。
-    /// 2: 再生の中断と、試みた認識の停止。3: 案内があり開始前で未有効化なら、音声出力の準備と有効化（失敗や所有喪失は案内を省くだけで、元の結果は保つ）。
-    /// 4: 所有が続く間、案内を最後まで読み上げる（失敗・取消・未完了は握りつぶす）。5: 音声出力を止め、試みた audio session を解除し。
-    /// 6: 所有が続いていれば結果を反映する（表示、または記憶の状態と一時停止）。既存の lifecycle / capture の後片付けもここ。
     private func performFailureOperation(
         _ outcome: FailureOutcome,
         origin: FailureOrigin,
@@ -1094,62 +1074,18 @@ final class ConversationViewModel {
     ) async {
         // 所有の確認は activeID を読むだけ。finish は最後の後片付けの 1 か所だけで行う。
         func owned() -> Bool { failureOwnership.activeID == failureID && isActiveOwner(owner) }
-        var audioActivationAttempted: Bool
-        let stopsRecognizer: Bool
-        switch origin {
-        case .turn(let stopRecognizer):
-            audioActivationAttempted = true
-            stopsRecognizer = stopRecognizer
-        case .preflight(let activationAttempted, let recognizerAttempted):
-            audioActivationAttempted = activationAttempted
-            stopsRecognizer = recognizerAttempted
-        }
-
-        // 2
         await replyPlayback.cancelAndWait()
-        if stopsRecognizer {
-            await dependencies.recognizer.stop()
-        }
+        await failurePlayback.run(outcome, origin: origin, dependencies: dependencies, owned: owned,
+            begin: { guidance in
+                self.viewState.isSpeakingFailureGuidance = true
+                self.transition(to: .speaking, caption: guidance)
+            },
+            mouth: { self.viewState.mouthPose = $0 },
+            end: {
+                self.viewState.mouthPose = .closed
+                self.viewState.isSpeakingFailureGuidance = false
+            })
 
-        // 3
-        let guidance = outcome.spokenGuidance
-        var speaksGuidance = guidance != nil && owned()
-        if speaksGuidance, !audioActivationAttempted {
-            do {
-                try await dependencies.speaker.prepare()
-                guard owned() else { throw CancellationError() }
-                audioActivationAttempted = true
-                try await dependencies.audioSession.activate()
-                guard owned() else { throw CancellationError() }
-            } catch {
-                speaksGuidance = false
-            }
-        }
-
-        // 4
-        if let guidance, speaksGuidance, owned() {
-            Self.guidanceLogger.info("event=failureGuidance kind=\(outcome.logKind, privacy: .public)")
-            viewState.isSpeakingFailureGuidance = true
-            transition(to: .speaking, caption: guidance)
-            // 開始前の actor hop も取り消す。後始末の Task 自体は取り消さず、子を待ってから手順 5 に進む。
-            let speech = Task { @MainActor [weak self] in
-                guard let self else { return }
-                await self.speakFailureGuidance(guidance, owner: owner, failureID: failureID)
-            }
-            failureSpeechTask = speech
-            await speech.value
-            if failureOwnership.activeID == failureID { failureSpeechTask = nil }
-            viewState.mouthPose = .closed
-            viewState.isSpeakingFailureGuidance = false
-        }
-
-        // 5
-        await dependencies.speaker.stop()
-        if audioActivationAttempted {
-            await dependencies.audioSession.deactivate()
-        }
-
-        // 6
         if owned() {
             if case .lifecycle = owner {
                 preflightOwnership.invalidate()
@@ -1175,26 +1111,6 @@ final class ConversationViewModel {
         }
     }
 
-    private func speakFailureGuidance(_ guidance: String, owner: ConversationTurnOwner, failureID: UInt64) async {
-        func owned() -> Bool { failureOwnership.activeID == failureID && isActiveOwner(owner) && !Task.isCancelled }
-        guard owned() else { return }
-        var mouthSequence = SpeechMouthPoseSequence()
-        do {
-            let stream = try await dependencies.speaker.speak(guidance)
-            for try await event in stream {
-                guard owned() else { break }
-                switch event {
-                case .started:
-                    viewState.mouthPose = .small
-                case .willSpeak:
-                    viewState.mouthPose = mouthSequence.nextWordPose()
-                case .finished, .cancelled:
-                    viewState.mouthPose = .closed
-                }
-            }
-        } catch {}
-    }
-
     private func pauseConversation(force: Bool = false, awaitsTapResume: Bool = false) async {
         viewState.isAwaitingTapToResume = awaitsTapResume
         actionIntentCounter &+= 1
@@ -1205,7 +1121,7 @@ final class ConversationViewModel {
             lifecycleGeneration &+= 1
             let transitionID = transitionOwnership.begin()
             invalidateForPause()
-            failureSpeechTask?.cancel()
+            failurePlayback.cancelSpeech()
             // The failure cleanup owns the audio teardown, so capture work is cancelled rather than stopped.
             let detached = detachInFlightTasks(cancelsCapture: true)
 

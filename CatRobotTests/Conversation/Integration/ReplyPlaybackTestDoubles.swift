@@ -11,35 +11,63 @@ struct UnreachableReply: ReplyGenerating {
     }
 }
 
+/// 返事を手で進める代役。本番の Hermes と同じく、途中の本文は確定前として、終わりに全体を確定した本文として届ける。
+/// `sendsDrafts: false` は、確定した本文だけを返す返事。
 actor ControlledReply: ReplyGenerating {
-    nonisolated let supportsStableReplyPrefix: Bool
-    private var continuation: AsyncThrowingStream<String, Error>.Continuation?
+    private let sendsDrafts: Bool
+    private var latest: String?
+    private var drafts: AsyncThrowingStream<ReplyDraft, Error>.Continuation?
+    private var confirmed: AsyncThrowingStream<String, Error>.Continuation?
     private(set) var lastRequestWasVoice: Bool?
     private var requests = 0
     private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
     let cancellation = ConversationTestGate()
     private(set) var resetCount = 0
-    init(stablePrefix: Bool = true) { supportsStableReplyPrefix = stablePrefix }
+    init(sendsDrafts: Bool = true) { self.sendsDrafts = sendsDrafts }
     func reset() async { resetCount += 1 }
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
-        let pair = AsyncThrowingStream<String, Error>.makeStream()
+        let (stream, continuation) = begin(String.self)
+        confirmed = continuation
+        noteRequest()
+        return stream
+    }
+    func streamReplyDrafts(to utterance: String) async throws -> AsyncThrowingStream<ReplyDraft, Error>? {
+        guard sendsDrafts else { return nil }
+        let (stream, continuation) = begin(ReplyDraft.self)
+        drafts = continuation
+        noteRequest()
+        return stream
+    }
+    private func begin<Element: Sendable>(_: Element.Type)
+        -> (AsyncThrowingStream<Element, Error>, AsyncThrowingStream<Element, Error>.Continuation) {
+        latest = nil; drafts = nil; confirmed = nil
+        let pair = AsyncThrowingStream<Element, Error>.makeStream()
         pair.continuation.onTermination = { [cancellation] reason in
             if case .cancelled = reason { Task { await cancellation.open() } }
         }
-        continuation = pair.continuation
+        return (pair.stream, pair.continuation)
+    }
+    private func noteRequest() {
         lastRequestWasVoice = ReplyInputContext.isVoice
         requests += 1
         let ready = waiters.filter { $0.0 <= requests }
         waiters.removeAll { $0.0 <= requests }
         ready.forEach { $0.1.resume() }
-        return pair.stream
     }
     func waitUntilRequested(_ count: Int = 1) async {
         if requests >= count { return }
         await withCheckedContinuation { waiters.append((count, $0)) }
     }
-    func yield(_ text: String) { continuation?.yield(text) }
-    func finish(throwing error: Error? = nil) { continuation?.finish(throwing: error) }
+    func yield(_ text: String) {
+        latest = text
+        drafts?.yield(.provisional(segment: 0, text: text))
+        confirmed?.yield(text)
+    }
+    func finish(throwing error: Error? = nil) {
+        if error == nil, let latest { drafts?.yield(.confirmed(latest)) }
+        drafts?.finish(throwing: error)
+        confirmed?.finish(throwing: error)
+    }
 }
 
 actor ControlledSpeaker: TestSentenceSpeaker {

@@ -5,7 +5,6 @@ enum ReplyTracePoint: String, Codable, Sendable {
     case request, firstCaption, firstSentence, streamFinished
     case hermesPostStarted, hermesRunAccepted, hermesFirstEventLine, hermesFirstDelta
     case speechEnqueued, speechStarted, speechFinished, finished
-    case firstCandidate, preparationStarted, preparationFinished, preparationUsed, preparationDiscarded
     case synthesisStarted, synthesisFinished, toolStarted, toolFinished
 }
 enum ReplyTraceTool: String, Codable, Sendable {
@@ -40,8 +39,7 @@ final class ReplyTrace: @unchecked Sendable {
     private var once: Set<String> = []
     private var intervals: [ReplyTracePoint: Int] = [:]
     private static let ends: [ReplyTracePoint: ReplyTracePoint] = [
-        .preparationFinished: .preparationStarted, .synthesisFinished: .synthesisStarted,
-        .toolFinished: .toolStarted
+        .synthesisFinished: .synthesisStarted, .toolFinished: .toolStarted
     ]
 
     init(id: UUID = UUID(), sink: any ReplyTraceSink, now: @escaping @Sendable () -> TimeInterval) {
@@ -60,7 +58,7 @@ final class ReplyTrace: @unchecked Sendable {
                 if Self.ends.values.contains(point) { intervals[point, default: 0] += 1 }
             }
             switch point {
-            case .firstCaption, .firstSentence, .firstCandidate, .speechStarted, .streamFinished:
+            case .firstCaption, .firstSentence, .speechStarted, .streamFinished:
                 guard once.insert(point.rawValue + (part?.rawValue ?? "") + (sentenceOrdinal.map(String.init) ?? "")).inserted else { return }
             default: break
             }

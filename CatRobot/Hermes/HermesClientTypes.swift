@@ -115,6 +115,7 @@ struct HermesRunStatus: RawRepresentable, Hashable, Sendable {
     let rawValue: String
     init(rawValue: String) { self.rawValue = rawValue }
 
+    static let unknown = HermesRunStatus(rawValue: "unknown")
     static let completed = HermesRunStatus(rawValue: "completed")
     static let cancelled = HermesRunStatus(rawValue: "cancelled")
     static let failed = HermesRunStatus(rawValue: "failed")
@@ -135,7 +136,16 @@ struct HermesRunHandle: Equatable, Sendable {
     let replayed: Bool
 }
 
+/// The server accepts exactly these two fields to acknowledge a lost execution.
+struct HermesExecution: Codable, Equatable, Sendable {
+    let admission_id: String
+    let execution_generation: Int
+
+    var isValid: Bool { HermesIdentifier.isValid(admission_id) && execution_generation >= 0 }
+}
+
 struct HermesRunState: Equatable, Sendable {
+    var execution: HermesExecution? = nil
     let runID: String
     let status: HermesRunStatus
     let sessionID: String?

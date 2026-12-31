@@ -8,7 +8,6 @@ struct HermesConversationTiming: Sendable {
 
 /// 通常会話の Hermes adapter。本文の正本はサーバーに置き、端末は識別子だけを持つ。
 actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, ModelAvailabilityChecking {
-    nonisolated let supportsStableReplyPrefix = false
     private let connection: @Sendable () async -> HermesConnection?
     /// その origin で run に付けるモデルと effort（設定「返答モデル」）。nil は Hermes の既定。
     private let runOptions: @Sendable (String) async -> HermesRunOptions?
@@ -24,11 +23,10 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
     private var loaded = false
     private var record: HermesSessionRecord?
     private var save: Task<Void, Never>?
-    private var prepared = false
-    // Track the restored tip through the first submission, including the durable pre-POST save.
-    private var hasUnsubmittedHistory = false
-    private var needsFreshHistory = false
+    private var historyGate = HermesHistoryPreparation()
     private var state: ConversationMemoryState = .unprepared
+    private var recovery: HermesRunRecovery?
+    private var checkingRecovery = false
     /// 401 を受けた接続（接続ごと）。どの要求の 401 でも記録し、明示の確認（recheckAvailability）でその接続を外すまで、その接続では何も送らない。
     /// 接続ごとに覚えるので、キーを替えた後に前のキーへ遅れて届いた 401 が今のキーの拒否を消すことはない。
     private var rejectedConnections: [(connection: HermesConnection, revision: UUID)] = []
@@ -40,8 +38,6 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
     private var active: HermesReplyOperation?
     private var generation: Task<Void, Never>?
     private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
-    private var preparingHistory: UUID?
-    private var historyWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
     private var starting: UUID?
     private var epoch: UInt64 = 0
     private var originEpoch: UInt64 = 0
@@ -126,7 +122,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         guard let current = await connection() else { throw ConversationServiceError.modelUnavailable(.hermesNotConfigured) }
         try ensureNotRefused(current)
         let prompt = utterance.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prompt.isEmpty, prompt.count <= 4_000 else { throw ConversationServiceError.inputTooLong }
+        try ConversationInput.validate(prompt)
         // ターンの初めに 1 回だけ読み、そのターンの再送では変えない（Hermes は body 全体で同じ送信かを判定する）。
         // 読むのはこの接続の origin の選択だけ（別の接続先で選んだモデルを送らない）。
         let options = await runOptions(current.origin)
@@ -210,7 +206,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                 await enqueueSave(selected).value
                 guard isCurrent(operation.selection), !operation.isCancelled else { throw ConversationServiceError.cancelled }
             }
-            sink.confirmed(Self.speechPrefix(reply.text), reply.replacesDrafts)
+            sink.confirmed(reply.speechPrefix, reply.replacesDrafts)
             setState(.ready)
             sink.finish(nil)
         } catch {
@@ -220,6 +216,13 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             let onTime = await withinDeadline(operation)
             if !onTime || error as? ConversationServiceError == .replyTimedOut {
                 expire(operation, into: sink)
+            }
+            if let unknown = error as? HermesUnknownRun, !operation.isCancelled, onTime, isCurrent(operation.selection) {
+                if !state.blocksConversation {
+                    pauseForRecovery(HermesRunRecovery(run: unknown.run, connection: operation.connection, epoch: epoch))
+                }
+                sink.finish(ConversationMemoryError.unavailable)
+                return
             }
             sink.finish(operation.isCancelled ? ConversationServiceError.cancelled : error)
         }
@@ -257,8 +260,8 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         if !apply.isEmpty {
             feedback = try await performDevice(apply, perform: deviceActions, for: operation)
         }
-        let text = Self.speechAfterVolume(speech, request: pending.volume, result: feedback?.volume,
-                                          isVoice: operation.isVoice, allowed: allowed)
+        let text = HermesConfirmedReply.speechAfterVolume(speech, request: pending.volume, result: feedback?.volume,
+                                                          isVoice: operation.isVoice, allowed: allowed)
         return HermesConfirmedReply(text: text, replacesDrafts: replacesDrafts)
     }
 
@@ -276,6 +279,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                 record.unadoptedPhotoIDs = (record.unadoptedPhotoIDs ?? []) + [leg.key]
             }
         }
+        var outage = HermesTransportOutage()
         var hadUncertainAttempt = false
         let trace = ReplyTraceContext.current
         let traceTool: ReplyTraceTool? = controls ? nil : .look
@@ -290,8 +294,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                 try ensureNotRefused(operation)
                 if !hadUncertainAttempt {
                     try checkPreparedHistory(for: operation.selection)
-                    hasUnsubmittedHistory = false
-                    needsFreshHistory = false
+                    historyGate.submitting()
                 }
                 do {
                     if !hadUncertainAttempt { trace?.mark(.hermesPostStarted, tool: traceTool) }
@@ -303,12 +306,14 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                     throw decided
                 } catch {
                     if Self.isDefiniteRefusal(error) {
+                        if controls, !hadUncertainAttempt { ReplyInputContext.submission?.refused() }
                         if error as? HermesClientError == .unauthorized { noteRefusal(of: operation) }
                         throw Self.present(error)
                     }
                     hadUncertainAttempt = true
                     guard !operation.isCancelled else { throw ConversationServiceError.cancelled }
                     try Task.checkCancellation()
+                    if outage.exhausted(after: error, at: await clock.now()) { throw ConversationServiceError.modelUnreachable }
                     try await clock.sleep(for: timing.submitRetryDelay)
                 }
             }
@@ -350,7 +355,8 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         try ensureNotRefused(operation)
         return try await operation.client.createRun(input: leg.input, sessionID: operation.sessionID, idempotencyKey: leg.key,
                                                     instructions: leg.instructions, options: operation.options,
-                                                    image: leg.image, isolation: self)
+                                                    image: leg.image, onSubmit: { ReplyInputContext.submission?.markSent() },
+                                                    isolation: self)
     }
 
     /// run の終端まで poll し、完了した出力を返す。終端を見たら、その run は stop の対象と記録から外す。
@@ -367,6 +373,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             guard !Task.isCancelled, !operation.isCancelled, refusalRevision(for: operation.connection) == nil else { return }
             let signal = await operation.client.awaitRunSignal(id: runID, onProgress: { progress in
                 guard !operation.isCancelled else { return }
+                wake.recordProgress()
                 drafts.receive(progress, leg: leg)
             }, onFirstLine: {
                 trace?.mark(.hermesFirstEventLine, tool: controls ? nil : .look)
@@ -387,6 +394,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
 
     private func pollUntilTerminal(_ runID: String, for operation: HermesReplyOperation,
                                    wake: HermesPollWake) async throws -> String {
+        var outage = HermesTransportOutage()
         while await withinDeadline(operation) {
             // 待ちの間に取り消されたら、次の照会を出さない。
             guard !operation.isCancelled else { throw ConversationServiceError.cancelled }
@@ -396,18 +404,27 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             let result: HermesRunState
             do {
                 result = try await operation.client.run(id: runID)
+                outage = HermesTransportOutage()
             } catch HermesClientError.runNotFound {
-                operation.markTerminal(runID)
+                operation.stopTracking(runID)
                 await settle(runID, for: operation)
                 throw ConversationServiceError.modelGenerationFailed
             } catch {
                 if error as? HermesClientError == .unauthorized { try throwRefusal(of: operation) }
                 guard !operation.isCancelled else { throw ConversationServiceError.cancelled }
+                try Task.checkCancellation()
+                let now = await clock.now()
+                if wake.takeProgress() { outage = HermesTransportOutage() }
+                if outage.exhausted(after: error, at: now) {
+                    // Leave this receipt alone. An unused, parallel photo is still cancelled on exit.
+                    operation.stopTracking(runID)
+                    throw ConversationServiceError.modelUnreachable
+                }
                 try await wake.pause(for: timing.pollInterval, clock: clock)
                 continue
             }
             if result.status.isTerminal {
-                operation.markTerminal(runID)
+                operation.stopTracking(runID)
                 await settle(runID, for: operation)
                 guard !operation.isCancelled else { throw ConversationServiceError.cancelled }
                 guard result.status == .completed,
@@ -418,6 +435,10 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             }
             guard await withinDeadline(operation) else { throw ConversationServiceError.replyTimedOut }
             guard !operation.isCancelled else { throw ConversationServiceError.cancelled }
+            if result.status == .unknown {
+                operation.stopTracking(runID)
+                throw HermesUnknownRun(run: result)
+            }
             if result.status.rawValue == "waiting_for_approval" {
                 await stop(operation)
                 throw ConversationServiceError.modelGenerationFailed
@@ -425,22 +446,6 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             try await wake.pause(for: timing.pollInterval, clock: clock)
         }
         throw ConversationServiceError.replyTimedOut
-    }
-
-    /// 音量を変えたと確認できるまでは、成功を前提にした返事を読まない。
-    private static func speechAfterVolume(_ speech: String, request: VolumeRequest?, result: VolumeResult?,
-                                          isVoice: Bool, allowed: Bool) -> String {
-        guard let request else { return speech }
-        guard isVoice else { return "音量を変えるときは、声で頼んでね。" }
-        guard request != .invalid else { return "音量をどう変えるか、もう一度教えてくれる？" }
-        guard allowed else { return "音量はそのままだよ。もう一度頼んでくれる？" }
-        switch result {
-        case .changed: return speech
-        case .atLimit: return "もうこれ以上は変えられない音量だよ。"
-        case .alreadyNear: return "もうそのくらいの音量だよ。"
-        case .unavailable: return "音量リモコンがまだ使えないみたい。"
-        case .unconfirmed, nil: return "音量が変わったか確認できなかったよ。"
-        }
     }
 
     /// 返事が頼んだ動作を、そのターンのうちに 1 回だけ実行する。古いターン・取消・期限切れなら何も動かさない。
@@ -459,25 +464,14 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         }
     }
 
-    private func followUp(with feedback: HermesDeviceFeedback) -> HermesTurnLeg {
-        let oversized = (feedback.jpeg?.count ?? 0) > Self.maximumImageBytes
-        let message = oversized ? "画像が大きすぎるため送れませんでした。" : (feedback.cameraMessage ?? "画像を取得できませんでした。")
-        let key = makeIdempotencyKey()
-        return HermesTurnLeg(input: HermesDeviceResult.text(id: key, cameraMessage: message),
-                             image: oversized ? nil : feedback.jpeg, key: key, instructions: HermesConversationInstructions.continuation)
-    }
-
     /// 撮影の結果を同じ session の続きの run で送り、その返事を待つ。続きの key と画像は 1 ターンに 1 回だけ作る。
     private func answerPhoto(_ feedback: HermesDeviceFeedback, for operation: HermesReplyOperation,
                              drafts: HermesProvisionalSpeech, speculative: Bool = false) async throws -> String {
         try Task.checkCancellation()
-        let leg = followUp(with: feedback)
+        let leg = HermesTurnLeg.followUp(with: feedback, key: makeIdempotencyKey())
         if speculative { operation.speculativePhotoID = leg.key }
         return try await submitAndAwait(leg, for: operation, drafts: drafts, keepsReceipt: speculative)
     }
-
-    /// Hermes の API server は body を 10 MB までしか受けない。base64 で 4/3 倍になる分と本文の余裕を残す。
-    private static let maximumImageBytes = 6_000_000
 
     private func expire(_ operation: HermesReplyOperation, into sink: HermesReplySink) {
         guard active === operation else { return }
@@ -505,7 +499,11 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                 pendingSubmissions.remove(ObjectIdentifier(operation))
                 unresolvedSubmission = unresolvedSubmission || uncertain
                 $0.hasUncertainSubmission = unresolvedSubmission || !pendingSubmissions.isEmpty
-                if accepted != nil { $0.hasTurns = true }
+                if let accepted {
+                    $0.hasTurns = true
+                    if $0.currentRunIDs == nil { $0.currentRunIDs = [] }
+                    $0.currentRunIDs?.insert(accepted)
+                }
             }
             if let accepted, !$0.unsettledRunIDs.contains(accepted) { $0.unsettledRunIDs.append(accepted) }
         }
@@ -596,7 +594,13 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                     if stop {
                         terminal = try await operation.client.stop(id: id, timeout: budget)?.isTerminal == true
                     } else {
-                        terminal = try await operation.client.run(id: id, timeout: budget).status.isTerminal
+                        let run = try await operation.client.run(id: id, timeout: budget)
+                        // A new conversation on this origin may still own receipts for its predecessor.
+                        let bound = operation.selection.record.currentRunIDs?.contains(id) == true
+                        if run.status == .unknown, bound || run.sessionID == operation.sessionID {
+                            throw HermesUnknownRun(run: run)
+                        }
+                        terminal = run.status.isTerminal
                     }
                     result = .success(terminal)
                 } catch HermesClientError.runNotFound {
@@ -646,6 +650,8 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             outcome = .failure(ConversationServiceError.modelUnavailable(.hermesUnauthorized))
         case .failure(let error as ConversationServiceError):
             outcome = .failure(error)
+        case .failure(let unknown as HermesUnknownRun):
+            outcome = .failure(unknown)
         case .failure:
             outcome = .success(false)
         }
@@ -690,7 +696,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
 
     private func settle(_ id: String, for operation: HermesReplyOperation) async {
         await updateRecord(for: operation) {
-            $0.unsettledRunIDs.removeAll { $0 == id }
+            $0.settle(id)
         }
     }
 
@@ -702,9 +708,10 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         starting = reservation
         defer { if starting == reservation { starting = nil } }
         epoch &+= 1
-        hasUnsubmittedHistory = false
-        needsFreshHistory = false
-        releaseHistoryPreparation()
+        historyGate.reset()
+        // A preparation arriving before the new record exists must wait for it, not read the old conversation.
+        let preparation = historyGate.begin(resetting: true)
+        defer { historyGate.finish(preparation) }
         let requestedEpoch = epoch
         await loadRecord()
         let current = await connection()
@@ -713,7 +720,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         let sameOrigin = record?.origin == origin
         if !sameOrigin { originEpoch &+= 1 }
         let unsettled = sameOrigin ? record?.unsettledRunIDs ?? [] : []
-        prepared = true
+        historyGate.prepared = true
         pendingSubmissions.removeAll()
         unresolvedSubmission = false
         if let origin {
@@ -732,14 +739,13 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         guard let selection = await selectRecord(for: current, requestedEpoch: requestedEpoch) else { return }
         try await waitForHistory(in: selection)
         guard isCurrent(selection), !Task.isCancelled else { return }
-        if case .restoreFailed = state { throw ConversationMemoryError.unavailable }
-        guard !prepared else { return }
+        if state.blocksConversation { throw ConversationMemoryError.unavailable }
+        guard !historyGate.prepared else { return }
 
         // History rows have no identity shared with run results. Keep this client's submission
         // and adoption on one side of the snapshot.
-        let preparation = UUID()
-        preparingHistory = preparation
-        defer { if preparingHistory == preparation { releaseHistoryPreparation() } }
+        let preparation = historyGate.begin()
+        defer { historyGate.finish(preparation) }
         while let active, isCurrent(active.selection), isCurrent(selection), !Task.isCancelled {
             await withCheckedContinuation { releaseWaiters.append($0) }
         }
@@ -747,7 +753,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         for attempt in 0...1 {
             guard let selected = latestSelection(in: selection) else { return }
             try Task.checkCancellation()
-            if case .restoreFailed = state { throw ConversationMemoryError.unavailable }
+            if state.blocksConversation { throw ConversationMemoryError.unavailable }
             let snapshot = selected.record
             if snapshot.hasTurns || snapshot.hasUncertainSubmission {
                 do {
@@ -755,27 +761,30 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
                           isCurrent(selected, tipRevision: result.tipRevision) else {
                         guard isCurrent(selection) else { return }
                         if attempt == 0 { continue }
-                        throw ConversationMemoryError.unavailable
+                        try Task.checkCancellation()
+                        try requireHistoryRefresh()
                     }
                     try Task.checkCancellation()
-                    if case .restoreFailed = state { throw ConversationMemoryError.unavailable }
-                    hasUnsubmittedHistory = true
+                    if state.blocksConversation { throw ConversationMemoryError.unavailable }
+                    historyGate.hasUnsubmittedHistory = true
                 } catch is HermesClientError {
                     // An ordinary offline failure keeps the conversation usable.
                     guard isCurrent(selection) else { return }
                     try Task.checkCancellation()
                     if selected.tipRevision != tipRevision, attempt == 0 { continue }
-                    if case .restoreFailed = state { throw ConversationMemoryError.unavailable }
-                    guard !needsFreshHistory else { throw ConversationMemoryError.unavailable }
+                    if state.blocksConversation { throw ConversationMemoryError.unavailable }
+                    if historyGate.needsFreshHistory { try requireHistoryRefresh() }
                 }
             }
-            prepared = true
+            historyGate.prepared = true
             setState(.ready)
             return
         }
     }
 
     func transcript() async throws -> [HermesTranscriptEntry] {
+        // The outgoing record remains in memory until the new conversation has been selected.
+        guard !historyGate.isResetting else { return [] }
         let requestedEpoch = epoch
         guard let current = await connection() else { throw ConversationServiceError.modelUnavailable(.hermesNotConfigured) }
         try ensureNotRefused(current)
@@ -803,12 +812,8 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             guard isCurrent(selected, tipRevision: selected.tipRevision), var updated = record else { return nil }
             try Task.checkCancellation()
             if fromTranscript, updated.sessionID != history.sessionID,
-               preparingHistory != nil || hasUnsubmittedHistory || needsFreshHistory {
-                needsFreshHistory = true
-                if prepared {
-                    prepared = false
-                    setState(.unprepared)
-                }
+               historyGate.invalidateIfNeeded() {
+                setState(.unprepared)
             }
             updated.sessionID = history.sessionID
             if !history.messages.isEmpty { updated.hasTurns = true }
@@ -835,7 +840,93 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
     }
 
     func memoryState() -> ConversationMemoryState { state }
-    func retryMemoryOperation() async throws { prepared = false; setState(.unprepared); try await prepareMemory() }
+
+    func retryMemoryOperation() async throws {
+        if let recovery {
+            try await checkRecovery(recovery, confirmed: false)
+        } else {
+            try await refreshMemory()
+        }
+    }
+
+    func resolveInterruptedRun(_ id: UUID) async throws {
+        guard let recovery, recovery.id == id, recovery.execution != nil else { return }
+        try await checkRecovery(recovery, confirmed: true)
+    }
+
+    private func pauseForRecovery(_ pending: HermesRunRecovery) {
+        historyGate.prepared = false
+        recovery = pending
+        setState(pending.state)
+    }
+
+    private func refreshMemory() async throws {
+        historyGate.prepared = false
+        setState(.unprepared)
+        try await prepareMemory()
+    }
+
+    private func invalidateConfirmation() {
+        recovery?.execution = nil
+        setState(.interrupted(resolutionID: nil))
+    }
+
+    private func checkRecovery(_ pending: HermesRunRecovery, confirmed: Bool) async throws {
+        guard !checkingRecovery else { return }
+        checkingRecovery = true
+        defer { checkingRecovery = false }
+        let current = pending.connection
+        let api = client(current)
+        let revision = tipRevision
+        func validate() async throws {
+            let latest = await connection()
+            try Task.checkCancellation()
+            guard epoch == pending.epoch, recovery?.id == pending.id,
+                  record?.unsettledRunIDs.contains(pending.runID) == true else { throw CancellationError() }
+            guard latest == current, revision == tipRevision else {
+                invalidateConfirmation()
+                throw ConversationMemoryError.unavailable
+            }
+            try ensureNotRefused(current)
+        }
+        do {
+            if !confirmed, await connection() != current {
+                guard epoch == pending.epoch, recovery?.id == pending.id else { return }
+                try await refreshMemory()
+                return
+            }
+            try await validate()
+            var status = try await api.recoveryStatus(id: pending.runID)
+            try await validate()
+            if confirmed, status?.status == .unknown, status?.sessionID == pending.sessionID,
+               let execution = pending.execution, status?.execution == execution {
+                // Consume the approval before suspension. Even a lost receipt only prompts a read.
+                invalidateConfirmation()
+                do {
+                    try await api.resolveUnknown(id: pending.runID, execution: execution, isolation: self)
+                } catch HermesClientError.unauthorized { throw HermesClientError.unauthorized }
+                catch { try Task.checkCancellation() }
+                try await validate()
+                status = try await api.recoveryStatus(id: pending.runID)
+                try await validate()
+            }
+            if let status, !status.status.isTerminal {
+                pauseForRecovery(HermesRunRecovery(run: status, connection: current, epoch: epoch))
+                return
+            }
+            guard var updated = record else { return }
+            updated.settle(pending.runID)
+            await enqueueSave(updated).value
+            guard epoch == pending.epoch, recovery?.id == pending.id else { return }
+            try await refreshMemory()
+        } catch HermesClientError.unauthorized {
+            noteRefusal(of: current)
+            if recovery?.id == pending.id {
+                invalidateConfirmation()
+            }
+            throw ConversationServiceError.modelUnavailable(.hermesUnauthorized)
+        }
+    }
 
     func memoryUpdates() -> AsyncStream<ConversationMemoryState> {
         let id = UUID()
@@ -847,6 +938,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
     }
     private func removeSubscriber(_ id: UUID) { subscribers.removeValue(forKey: id) }
     private func setState(_ value: ConversationMemoryState) {
+        if recovery?.state != value { recovery = nil }
         state = value
         for continuation in subscribers.values { continuation.yield(value) }
     }
@@ -871,16 +963,13 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         }
         epoch &+= 1
         originEpoch &+= 1
-        hasUnsubmittedHistory = false
-        needsFreshHistory = false
-        releaseHistoryPreparation()
+        historyGate.reset()
         pendingSubmissions.removeAll()
         unresolvedSubmission = false
         if record != nil, let active {
             active.cancel()
             scheduleStop(for: active)
         }
-        prepared = false
         setState(.unprepared)
         let value = HermesSessionRecord(origin: current.origin, sessionID: makeSessionID())
         let write = enqueueSave(value)
@@ -890,7 +979,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
     }
 
     private func waitForHistory(in selection: HermesRecordSelection, deadline: Date? = nil) async throws {
-        while preparingHistory != nil, isCurrent(selection) {
+        while historyGate.isPreparing, isCurrent(selection) {
             try Task.checkCancellation()
             let id = UUID()
             let timer = deadline.map { deadline in
@@ -901,7 +990,7 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
             }
             defer { timer?.cancel() }
             try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { historyWaiters[id] = $0 }
+                try await withCheckedThrowingContinuation { historyGate.waiters[id] = $0 }
             } onCancel: {
                 Task { await self.finishHistoryWait(id, throwing: CancellationError()) }
             }
@@ -909,21 +998,21 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
     }
 
     private func finishHistoryWait(_ id: UUID, throwing error: Error) {
-        historyWaiters.removeValue(forKey: id)?.resume(throwing: error)
-    }
-
-    private func releaseHistoryPreparation() {
-        preparingHistory = nil
-        let waiters = historyWaiters.values
-        historyWaiters.removeAll()
-        for waiter in waiters { waiter.resume() }
+        historyGate.waiters.removeValue(forKey: id)?.resume(throwing: error)
     }
 
     private func checkPreparedHistory(for selection: HermesRecordSelection) throws {
-        if case .restoreFailed = state { throw ConversationMemoryError.unavailable }
-        guard !needsFreshHistory || (prepared && tipRevision == selection.tipRevision) else {
+        if state.blocksConversation { throw ConversationMemoryError.unavailable }
+        guard !historyGate.needsFreshHistory || (historyGate.prepared && tipRevision == selection.tipRevision) else {
+            if isCurrent(selection) { try requireHistoryRefresh() }
             throw ConversationMemoryError.unavailable
         }
+    }
+
+    private func requireHistoryRefresh() throws -> Never {
+        historyGate.requireRefresh()
+        if !state.blocksConversation { setState(.refreshFailed) }
+        throw ConversationMemoryError.unavailable
     }
 
     private func latestSelection(in selection: HermesRecordSelection) -> HermesRecordSelection? {
@@ -965,47 +1054,4 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         if case HermesClientError.httpStatus(let code) = error, code == 429 || code == 503 { return .modelUnreachable }
         return .modelGenerationFailed
     }
-    private static func speechPrefix(_ text: String) -> String {
-        guard text.count > 2_000 else { return text }
-        let prefix = String(text.prefix(2_000))
-        guard let end = prefix.lastIndex(where: { "。！？!?\n".contains($0) }) else { return prefix }
-        return String(prefix[...end])
-    }
-}
-
-/// 受け付けたターン（`beginTurn`）。operation は active に置いてある。
-private struct HermesTurnStart {
-    let prompt: String
-    let operation: HermesReplyOperation
-}
-
-/// 確定した返事。adoptsEarlyPhoto は、早く送った写真の答えを使ったこと。replacesDrafts は、途中まで出した本文を置き換えること。
-private struct HermesConfirmedReply {
-    let text: String
-    var adoptsEarlyPhoto = false
-    var replacesDrafts = false
-}
-
-/// 1 ターンの返事の出口。provisional は確定前の本文（区切りの番号と累積。nil なら出さない）、confirmed は確定した返事。
-private struct HermesReplySink: Sendable {
-    let provisional: (@Sendable (Int, String) -> Void)?
-    let confirmed: @Sendable (String, Bool) -> Void
-    let finish: @Sendable (Error?) -> Void
-}
-
-/// 別の Task で送る要求について、送り出すのと取り消されるののどちらが先かを 1 回だけ決める。
-private final class HermesSendGate: @unchecked Sendable {
-    private let lock = NSLock()
-    private var sent: Bool?
-
-    /// 送り出してよければ true（もう取り消されない）。
-    func commit() -> Bool {
-        lock.withLock {
-            if sent == nil { sent = true }
-            return sent == true
-        }
-    }
-
-    /// まだ送り出していなければ、もう送らない。
-    func close() { lock.withLock { if sent == nil { sent = false } } }
 }

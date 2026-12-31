@@ -26,6 +26,8 @@ git ls-tree -r --name-only 69c2a229ac10f410d3101de468e198ad2fa60944 -- docs/   #
 
 外したファイルの一覧・サイズは[削除記録](maintenance/2026-10-28-removed-files.json)にあります。残した文書から外した資料への Markdown リンクは、基準コミットの GitHub URL に書き換えました。本文中のパス表記（`renders/round-N/` や計画のパスなど）は、上の基準コミットで開いてください。
 
+[会話開始の実機計測と保留時の復旧](validation/2026-12-31-carot-conversation-improvements.md)に、起動時間の比較条件と同じ会話へ戻る手順を記録しています。
+
 ## 現役の仕様（`superpowers/specs/`）
 
 2026-11-26 から、返事は設定した Hermes が担当し、声の宛先の判定は端末の中で、呼びかけの言葉（設定で文字か声で入力）と顔の向き、返事の後の会話継続窓だけで行います。下の表の聞き返し（#23・#29）と AI による宛先の判定（#30）は、この変更で廃止しました。現行の通信経路は[アーキテクチャ](architecture.md)に記載しています。
@@ -49,7 +51,7 @@ git ls-tree -r --name-only 69c2a229ac10f410d3101de468e198ad2fa60944 -- docs/   #
 | [2026-10-28 main の整理](superpowers/specs/2026-10-28-main-refactor-design.md) | 今回の責務整理・旧経路の退役・文書とブランチの整理 |
 | [2026-10-28 顔の向きによる追尾条件](superpowers/specs/2026-10-28-face-facing-gate-design.md) | 顔の向き（Vision の yaw/pitch）で追尾する顔を絞る条件。左右の判定中心は照準補正に連動 |
 | [2026-10-28 日本語の読み変換](superpowers/specs/2026-10-28-jpreprocess-pronunciation-design.md) | jpreprocessによる読み変換と旧2語置換の廃止 |
-| [2026-10-29 話し始めるまでの短縮](superpowers/specs/2026-10-29-response-latency-design.md) | モデル・声を維持し、短い一文目の音声を確定待ち中に準備 |
+| [2026-10-29 話し始めるまでの短縮](superpowers/specs/2026-10-29-response-latency-design.md) | モデル・声を維持し、短い一文目の音声を確定待ち中に準備（この準備は 2026-12-31 に撤去。今は文が届くとすぐ合成） |
 | [2026-10-29 日本語読み上げの修復](superpowers/specs/2026-10-29-natural-japanese-speech-repair-design.md) | 日本語の原表記を保ち、Latin語/+だけを補正する現行仕様 |
 | [2026-11-06 中立発話の履歴](superpowers/specs/2026-11-06-neutral-history-design.md) | issue #23。元発話と正常完了した聞き返しを保存し、次のClaude応答へ渡す。肯定語で元発話を再送する部分は#29で廃止 |
 | [2026-11-06 音量0の警告](superpowers/specs/2026-11-06-muted-audio-warning-design.md) | issue #26。再生音量0を警告チップで知らせ、音量を上げると消す |

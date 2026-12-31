@@ -4,7 +4,6 @@ import Foundation
 struct MotionReplyGenerator: ReplyGenerating {
     let base: any ReplyGenerating
     let motion: any ReplyTurnObserving
-    var supportsStableReplyPrefix: Bool { base.supportsStableReplyPrefix }
 
     init(base: any ReplyGenerating, motion: any ReplyTurnObserving) {
         self.base = base

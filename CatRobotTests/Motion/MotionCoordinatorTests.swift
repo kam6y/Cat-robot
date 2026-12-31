@@ -65,7 +65,9 @@ final class MotionCoordinatorTests: XCTestCase {
             h.motion.requestIdleFaceMotion(yaw: 2, pitch: 1)
             if gate != 3 { h.motion.requestYawnMotion(pitch: -10) } // Yawn may now pause tracking.
             await h.drain()
-            XCTAssertTrue(h.sentCommands.isEmpty, "gate \(gate)")
+            let gesture: [RobotCommand] = gate == 5
+                ? [.gestureAt(id: 1, ampDeci: 150, repeats: 1, speed: 100, yawDeci: 0, pitchDeci: 0)] : []
+            XCTAssertEqual(h.sentCommands, gesture, "gate \(gate)")
             h.motion.setControlMode(.conversation)
             h.preferences.idleEnabled = true
             h.preferences.trackingEnabled = false
@@ -73,7 +75,7 @@ final class MotionCoordinatorTests: XCTestCase {
             h.motion.setAutomaticMotionSuspended(false)
             h.link.emitStatus(robotStatus())
             await h.advanceFresh(by: 10)
-            XCTAssertTrue(h.sentCommands.isEmpty, "Rejected cues must not be queued: gate \(gate)")
+            XCTAssertEqual(h.sentCommands, gesture, "Rejected cues must not be queued: gate \(gate)")
         }
     }
 
@@ -122,13 +124,13 @@ final class MotionCoordinatorTests: XCTestCase {
         XCTAssertTrue(h.sentCommands.isEmpty)
     }
 
-    func testSpeechReleasesOnceAndKeepsRunningAfterSpeechEnds() async {
+    func testReservationStartsAtOnceAndSpeechNeitherReplaysNorCutsIt() async {
         let h = MotionHarness()
         let turn = MotionTurnID()
         h.motion.beginTurn(turn)
         XCTAssertEqual(h.motion.reserve(.init(gesture: .nod, intensity: .large, repeats: 1), for: turn), .reserved(cycles: 1))
         await h.drain()
-        XCTAssertTrue(h.sentCommands.isEmpty)
+        XCTAssertEqual(h.gestureCommands.count, 1)
         h.motion.speechStarted(turn)
         h.motion.speechStarted(turn)
         h.motion.speechFinished(turn)
@@ -580,12 +582,13 @@ final class MotionCoordinatorTests: XCTestCase {
         await h.startCycle()
         await h.clock.advance(by: 0.2)
         let next = h.reserve(.shake)
+        await h.clock.advance(by: 0.2)
         h.motion.speechStarted(next)
-        await h.completeCycle(after: 1.32)
+        await h.completeCycle(after: 1.12)
         let sent = h.trace.events.last { $0.turn == next && $0.point == .sent }
         XCTAssertEqual(sent?.at ?? -1, 1.52, accuracy: 0.001)
-        XCTAssertEqual(sent?.speechToSend ?? -1, 1.32, accuracy: 0.001)
-        XCTAssertEqual(sent?.previousCycleWait ?? -1, 1.32, accuracy: 0.001)
+        XCTAssertEqual(sent?.speechToSend ?? -1, 1.12, accuracy: 0.001)
+        XCTAssertEqual(sent?.previousCycleWait ?? -1, 1.32, accuracy: 0.001, "The wait counts from the reservation, not from speech")
         XCTAssertNotNil(h.trace.events.first { $0.turn == next && $0.point == .eligible })
     }
     func testCenteringIsChargedOnlyForTheFirstPendingCycle() async {

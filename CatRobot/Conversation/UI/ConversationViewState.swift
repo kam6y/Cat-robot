@@ -159,6 +159,7 @@ struct ConversationActions {
     /// 会話メニューから。確認を出し、確定で始める。
     var requestNewConversation: () -> Void = {}
     var retryMemory: () -> Void = {}
+    var requestResolution: (UUID) -> Void = { _ in }
     var idleFaceMotion: (CatIdleNeckCue) -> Void = { _ in }
     var cancelIdleFaceMotion: () -> Void = {}
 }

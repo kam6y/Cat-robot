@@ -2,7 +2,6 @@ import XCTest
 @testable import CatRobot
 
 private actor LookingReply: ReplyGenerating {
-    nonisolated let supportsStableReplyPrefix = true
     let base = ControlledReply()
     let look: any LookControlling
     private(set) var scopes: [MotionTurnID?] = []
@@ -10,10 +9,17 @@ private actor LookingReply: ReplyGenerating {
     init(look: any LookControlling) { self.look = look }
     func reset() async { await base.reset() }
     func streamReply(to utterance: String) async throws -> AsyncThrowingStream<String, Error> {
+        try await takePhoto()
+        return try await base.streamReply(to: utterance)
+    }
+    func streamReplyDrafts(to utterance: String) async throws -> AsyncThrowingStream<ReplyDraft, Error>? {
+        try await takePhoto()
+        return try await base.streamReplyDrafts(to: utterance)
+    }
+    private func takePhoto() async throws {
         scopes.append(MotionTurnContext.current)
         let output = try await RobotDeviceActionPerformer(motion: NoopRobotMotionController(), look: look).perform(.photo)
         if output.jpeg != nil { imageCount += 1 }
-        return try await base.streamReply(to: utterance)
     }
 }
 

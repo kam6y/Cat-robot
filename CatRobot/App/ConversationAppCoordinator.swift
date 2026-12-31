@@ -30,6 +30,7 @@ final class ConversationAppCoordinator {
     private var isVoiceSettingsClosed: Bool { sheetPhase == .closed }
     /// 前面でなくなる・シートを開く・眠ると閉じる。
     private(set) var confirmsNewConversation = false
+    private(set) var pendingResolution: UUID?
     @ObservationIgnored private var voiceSettingsTask: Task<Void, Never>?
     private(set) var destination: ConversationAppDestination = .onboarding
     let inactivity: ConversationInactivity
@@ -252,7 +253,7 @@ final class ConversationAppCoordinator {
     }
 
     private func acceptsWake(_ action: WakeRequest.Action) -> Bool {
-        destination == .conversation && !confirmsNewConversation
+        destination == .conversation && !confirmsNewConversation && pendingResolution == nil
             && (action == .manual || (action == .dock && !pausedBeforeSleep))
     }
 
@@ -419,6 +420,22 @@ final class ConversationAppCoordinator {
         confirmsNewConversation = false
     }
 
+    private func requestResolution(_ id: UUID) {
+        guard permitsAction(allowWhileSleeping: false),
+              viewModel.viewState.memoryState == .interrupted(resolutionID: id) else { return }
+        pendingResolution = id
+    }
+
+    func confirmResolution(_ id: UUID) {
+        guard pendingResolution == id else { return }
+        pendingResolution = nil
+        launchAction { await $0.viewModel.retryMemoryOperation(confirming: id) }
+    }
+
+    func cancelResolution() {
+        pendingResolution = nil
+    }
+
     /// 設定と履歴のどちらからも、同じ経路で会話に戻る。
     func closeVoiceSettings() {
         guard sheetPhase != .opening, sheetPhase != .closing, settingsModel?.calibration == nil else { return }
@@ -476,6 +493,7 @@ final class ConversationAppCoordinator {
             startNewConversation: { [weak self] in self?.launchNewConversation() },
             requestNewConversation: { [weak self] in self?.requestNewConversation() },
             retryMemory: { [weak self] in self?.retryMemory() },
+            requestResolution: { [weak self] in self?.requestResolution($0) },
             idleFaceMotion: { [weak self] in self?.requestIdleMotion($0) },
             cancelIdleFaceMotion: { [weak self] in self?.motion.cancelIdleFaceMotion() }
         )
@@ -594,6 +612,7 @@ final class ConversationAppCoordinator {
     private func invalidateActionTasksForSceneInactivity() {
         // 前面でなくなる・modal を開く・眠るときは、出していた確認も取り消す（戻ったら選び直す）。
         confirmsNewConversation = false
+        pendingResolution = nil
         actionSceneGeneration &+= 1
         for task in actionTasks.values {
             task.cancel()

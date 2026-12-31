@@ -247,31 +247,30 @@ final class FaceTrackingMotionTests: XCTestCase {
         XCTAssertTrue(h.sentCommands.isEmpty)
     }
 
-    func testToolReservationInvalidatesPendingTrackingBeforeSpeech() async {
+    func testToolReservationReplacesPendingTracking() async {
         let h = makeHarness()
         h.link.writable = false
         follow(h, yaw: 10)
         await h.drain()
-        let turn = h.reserve()
+        h.reserve()
         h.link.writable = true
         h.link.flush()
         await h.drain()
-        XCTAssertTrue(h.sentCommands.isEmpty)
-        h.motion.speechStarted(turn)
-        await h.drain()
         XCTAssertEqual(h.gestureCommands.count, 1)
+        XCTAssertEqual(h.sentCommands, h.gestureCommands)
     }
 
     func testEveryExpressiveToolUsesExecutionTimePose() async throws {
         for (gesture, id, amp) in [(RobotGesture.nod, 1, 150), (.shake, 2, 250), (.tilt, 3, 150),
                                     (.lookUp, 5, 200), (.lookDown, 6, 200)] {
             let h = makeHarness()
-            h.link.emitStatus(robotStatus(yaw: -200, pitch: 20))
+            h.link.emitStatus(robotStatus(flags: [.link, .moving], yaw: -200, pitch: 20))
             follow(h, yaw: -30, pitch: 6)
             await h.drain()
-            let turn = h.reserve(gesture)
+            h.reserve(gesture)
+            await h.drain()
+            XCTAssertTrue(h.sentCommands.isEmpty, "The gesture waits until the neck rests")
             h.link.emitStatus(robotStatus(yaw: -340, pitch: 60))
-            h.motion.speechStarted(turn)
             await h.drain()
             let command = try XCTUnwrap(h.sentCommands.last)
             XCTAssertEqual(try RobotProtocol.encode(command), Data([10, UInt8(id), UInt8(amp), 1, 100, 0xAC, 0xFE, 60, 0]))

@@ -43,10 +43,12 @@ final class RobotLinkTests: XCTestCase {
         }
     }
 
-    func testMotionReservedDuringWakeIsNotPlayedWhenSpeechStartsLater() async {
+    func testMotionWaitingForTheNeckToRestIsNotPlayedAfterWake() async {
         let h = RobotLinkHarness()
         await h.connectReady()
         let motion = MotionCoordinator(link: h.link, clock: h.clock, preferences: h.preferences)
+        h.receiveStatus(robotStatus(flags: [.link, .moving], pingSeq: pings(h).last ?? 0))
+        await h.drain()
         let turn = MotionTurnID()
         motion.beginTurn(turn)
         let nod = RobotMotionRequest(gesture: .nod, intensity: .small, repeats: 1)
@@ -59,8 +61,6 @@ final class RobotLinkTests: XCTestCase {
             h.receiveStatus(robotStatus(pingSeq: pings(h).last ?? 0))
             await h.drain()
         }
-        motion.speechStarted(turn)
-        await h.drain()
         XCTAssertFalse(h.transport.commands.contains { if case .gestureAt = $0 { true } else { false } })
         XCTAssertEqual(motion.reserve(nod, for: turn), .reserved(cycles: 1))
     }
