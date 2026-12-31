@@ -25,12 +25,21 @@ final class CatFaceLifePresentationTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(250))
         fixture.state.inactivity = .sleepy
         try await Task.sleep(for: .milliseconds(2_600))
-        let peak = capture(host.view, name: "idle-life-live-yawn")
-        XCTAssertGreaterThan(try lowerMouthCoralPixels(peak), 200, "The live transition must display the large yawning mouth")
+        // Interrupt at the peak, before encoding attachments or scanning full-resolution images.
+        let peak = snapshot(host.view)
         fixture.state.phase = .speaking
         fixture.state.mouthPose = .closed
-        try await Task.sleep(for: .milliseconds(400))
-        let interrupted = capture(host.view, name: "idle-life-interrupted-speaking")
+
+        // SwiftUI can start drawing late on a busy simulator. Sample at 1x, well before
+        // the uninterrupted yawn would finish closing (3.2 s + 0.7 s from onset).
+        let cleared = try await waitUntil(timeout: .milliseconds(750)) {
+            (try? self.lowerMouthCoralPixels(self.settleRendering(host.view))) == 0
+        }
+        let interrupted = snapshot(host.view)
+        attach(peak, name: "idle-life-live-yawn")
+        attach(interrupted, name: "idle-life-interrupted-speaking")
+        XCTAssertGreaterThan(try lowerMouthCoralPixels(peak), 200, "The live transition must display the large yawning mouth")
+        XCTAssertTrue(cleared, "Speech must interrupt the yawn before its natural release completes")
         XCTAssertEqual(try lowerMouthCoralPixels(interrupted), 0, "Speech owns the face immediately after its normal transition")
     }
 
@@ -65,14 +74,22 @@ final class CatFaceLifePresentationTests: XCTestCase {
     }
 
     private func capture(_ view: UIView, name: String) -> UIImage {
-        let image = UIGraphicsImageRenderer(bounds: view.bounds).image { _ in
-            view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+        let image = snapshot(view)
+        attach(image, name: name)
+        return image
+    }
+
+    private func snapshot(_ view: UIView) -> UIImage {
+        UIGraphicsImageRenderer(bounds: view.bounds).image { _ in
+            XCTAssertTrue(view.drawHierarchy(in: view.bounds, afterScreenUpdates: true))
         }
+    }
+
+    private func attach(_ image: UIImage, name: String) {
         let attachment = XCTAttachment(image: image)
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
-        return image
     }
 
     private func lowerMouthCoralPixels(_ image: UIImage) throws -> Int {

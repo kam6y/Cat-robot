@@ -161,6 +161,25 @@ final class CatFaceLifeTests: XCTestCase {
         await h.stop()
     }
 
+    func testSpeechInterruptsPeakYawnWithoutWaitingForRelease() async {
+        let h = LifeHarness()
+        await h.start(expression: .neutral)
+        await h.start(expression: .sleepy)
+        await h.clock.advance(by: 1.6)
+        await h.clock.advance(by: 0.2)
+        XCTAssertEqual(h.frames.last?.appearance, .yawning)
+
+        await h.start(expression: .speaking, enabled: false)
+        XCTAssertEqual(h.frames.last?.appearance, .speaking)
+        XCTAssertEqual(h.frames.last?.duration, 0)
+        XCTAssertEqual(h.clock.pendingSleepCount, 0)
+
+        let count = h.frames.count
+        await h.clock.advance(by: 5)
+        XCTAssertEqual(h.frames.count, count, "The cancelled yawn must not restore the sleepy face")
+        await h.stop()
+    }
+
     func testDisappearanceAndReturnDoNotReplayAnUnseenSleepyTransition() async {
         let h = LifeHarness()
         await h.start(expression: .neutral)
