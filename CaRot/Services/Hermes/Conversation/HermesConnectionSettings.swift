@@ -1,8 +1,8 @@
 import Foundation
 import Observation
 
-/// 通常会話の接続設定。接続先は https の root（scheme・host・port）だけを UserDefaults に置き、
-/// API キーは Keychain に接続先の origin ごとに置く（別の接続先へ古いキーを送らない）。
+/// 通常会話の接続設定。接続先は HTTPS のルートか /p/<profile> を UserDefaults に置き、
+/// API キーは Keychain にプロファイルを含む接続先ごとに置く。
 /// 会話はターンごとに `connection()` を読む。保存直後のターンからそのまま効く。
 /// モデルと effort の選択（`models`）も接続先の origin ごとに置き、候補は同じ transport でその接続先から読む。
 @MainActor @Observable
@@ -46,6 +46,7 @@ final class HermesConnectionSettings {
     /// 保存済みの接続先の origin にキーがあるか（値は持たない。表示用で、会話はこれを見ない）。
     private(set) var hasSavedKey = false
     @ObservationIgnored private var keyStatusRevision = UUID()
+    @ObservationIgnored private var pendingSave: Task<Void, Error>?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let credentials: @Sendable (String) -> any HermesCredentialStore
     /// 保存済みの接続先で選んだモデルと effort、その候補。
@@ -67,19 +68,22 @@ final class HermesConnectionSettings {
         KeychainHermesCredentialStore(service: KeychainHermesCredentialStore.conversationService, account: origin)
     }
 
-    /// https の root だけを受け付け、scheme と host を小文字に、既定の 443 を省いた形にそろえる（同じ相手に origin を 1 つ）。
-    /// userinfo・path・query・fragment、IPv6 リテラル、範囲外の port は受け付けない（キーを別の場所へ送らないため）。
+    /// HTTPS のルートと Hermes の /p/<profile> だけを許可し、末尾の / と既定の 443 を省く。
     nonisolated static func endpoint(from text: String) -> URL? {
         guard let parts = URLComponents(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
               parts.scheme?.lowercased() == "https",
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
-              parts.path.isEmpty || parts.path == "/",
               let host = parts.host?.lowercased(), isHostName(host) else { return nil }
         if let port = parts.port, !(1...65535).contains(port) { return nil }
         var root = URLComponents()
         root.scheme = "https"
         root.host = host
         root.port = parts.port == 443 ? nil : parts.port
+        let path = parts.percentEncodedPath
+        if !path.isEmpty && path != "/" {
+            guard let match = path.wholeMatch(of: #//p/([a-z0-9][a-z0-9_-]{0,63})/?/#) else { return nil }
+            root.path = "/p/\(match.1)"
+        }
         return root.url
     }
 
@@ -96,8 +100,15 @@ final class HermesConnectionSettings {
         return HermesCredential(apiKey: key)
     }
 
-    func save(draft: Draft) async throws {
-        try await save(endpointText: draft.endpointText, apiKey: draft.apiKey)
+    /// 「保存」の操作中に登録し、直後に設定を閉じても接続先の読み取りが追い越さないようにする。
+    func beginSave(draft: Draft) -> Task<Void, Error> {
+        let previous = pendingSave
+        let write = Task {
+            _ = await previous?.result
+            try await save(endpointText: draft.endpointText, apiKey: draft.apiKey)
+        }
+        pendingSave = write
+        return write
     }
 
     /// 接続先とキーを確かめ、入力されたキーをその origin に保存してから接続先を保存する。
@@ -158,6 +169,11 @@ final class HermesConnectionSettings {
 
     /// そのターンの接続。接続先と、その origin に保存されたキーがそろっていなければ nil（未設定）。
     func connection() async -> HermesConnection? {
+        // 失敗した場合も書込みの完了を待ち、保存済みの接続先とキーを使う。
+        while let write = pendingSave {
+            _ = await write.result
+            if pendingSave == write { pendingSave = nil }
+        }
         guard let endpoint else { return nil }
         guard let credential = try? await credentials(HermesConnection.origin(of: endpoint)).load() else { return nil }
         return HermesConnection(endpoint: endpoint, credential: credential)

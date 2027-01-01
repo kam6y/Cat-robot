@@ -315,6 +315,7 @@ final class ConversationViewModel {
             resetTurnPresentation(stopping: .playbackFailed)
             await pauseConversation(awaitsTapResume: true)
         case .interruptionEnded:
+            // システムから再開を勧められても、聞き取りの再開は猫のタップを待つ。
             break
         case .outputVolumeChanged:
             guard !isShutdown, !isShuttingDown, !Task.isCancelled else { return }
@@ -396,6 +397,15 @@ final class ConversationViewModel {
                 self.viewState.memoryState = state
             }
         }
+    }
+
+    /// 古い会話の復旧待ちが startConversation を止める前に、接続先と画面の状態をそろえる。
+    func applyConnectionChange() async {
+        guard await dependencies.memory.selectChangedConnection() else { return }
+        clearNotice()
+        viewState.caption = ""
+        viewState.provisionalTranscript = ""
+        viewState.memoryState = await dependencies.memory.memoryState()
     }
 
     /// 会話を新しく始め直す（Hermes では新しい session に替わる）。進行中のターンは取り消すが、

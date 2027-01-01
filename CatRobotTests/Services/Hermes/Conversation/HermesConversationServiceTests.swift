@@ -1098,6 +1098,24 @@ final class HermesConversationServiceTests: XCTestCase {
         XCTAssertFalse(methods.contains("DELETE"))
     }
 
+    func testSwitchingToNamedProfileNeverSendsRootHistoryOrPendingRuns() async throws {
+        let records = continued(unsettled: ["root-pending"])
+        let robot = HermesConnection(endpoint: URL(string: "https://hermes.test:8443/p/catrobot")!,
+                                     credential: HermesCredential(apiKey: "robot-key"))
+        let server = FakeHermesServer(runs: [hermesAccepted("new-run")],
+                                      polls: ["new-run": [hermesRun("new-run", "completed", output: "やあ")]])
+        let service = makeService(server, records: records, connection: .some(robot), sessionIDs: ["new-session"])
+        try await service.prepareMemory()
+        _ = try await collectReplies(try await service.streamReply(to: "やあ"))
+        let requests = await server.requests
+        XCTAssertEqual(requests.map { $0.url.path }, ["/p/catrobot/v1/runs", "/p/catrobot/v1/runs/new-run"])
+        XCTAssertEqual(requests.first?.jsonBody?["session_id"], "new-session")
+        XCTAssertTrue(requests.allSatisfy { $0.headers["Authorization"] == "Bearer robot-key" })
+        let record = await records.record
+        XCTAssertEqual(record?.origin, "https://hermes.test:8443/p/catrobot")
+        XCTAssertEqual(record?.sessionID, "new-session")
+    }
+
     func testAnotherOriginNeverReceivesTheOldSession() async throws {
         let records = continued(unsettled: ["run-old"])
         let server = FakeHermesServer(runs: [hermesAccepted("run-1")], polls: ["run-1": [hermesRun("run-1", "completed", output: "やあ")]])

@@ -27,6 +27,23 @@ final class HermesRunClientTests: XCTestCase {
         XCTAssertEqual(capabilities.raw, Data(#"{"name":"hermes","tools":["echo"]}"#.utf8))
     }
 
+    func testNamedProfileRoutesCapabilitiesRunsAndHistoryUnderTheSamePrefix() async throws {
+        let endpoint = try XCTUnwrap(HermesConnectionSettings.endpoint(from: "https://hermes.example:8443/p/catrobot"))
+        let transport = RecordingHermesTransport(responses: [
+            .json(200, "{}"),
+            .json(202, #"{"run_id":"run-1","status":"started","replayed":false}"#),
+            .json(200, #"{"object":"list","session_id":"cat-session","data":[]}"#)
+        ])
+        let client = HermesRunClient(endpoint: endpoint, credential: HermesCredential(apiKey: "robot-key"), transport: transport)
+        _ = try await client.capabilities()
+        _ = try await client.createRun(input: "hello", sessionID: "cat-session", idempotencyKey: UUID())
+        _ = try await client.history(sessionID: "cat-session")
+        let requests = await transport.requests
+        XCTAssertEqual(requests.map { $0.url.path }, ["/p/catrobot/v1/capabilities", "/p/catrobot/v1/runs",
+                                                      "/p/catrobot/api/sessions/cat-session/messages"])
+        XCTAssertTrue(requests.allSatisfy { $0.headers["Authorization"] == "Bearer robot-key" })
+    }
+
     func testUnauthorizedIsReportedAsItsOwnError() async throws {
         let transport = RecordingHermesTransport(responses: [.json(401, #"{"error":"unauthorized"}"#)])
         let client = try makeClient(transport)

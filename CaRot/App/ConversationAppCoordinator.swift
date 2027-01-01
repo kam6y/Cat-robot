@@ -21,7 +21,7 @@ enum ConversationSheet: Equatable, Sendable {
 @MainActor
 @Observable
 final class ConversationAppCoordinator {
-    /// 設定と履歴は会話を止めてから表示し、録音の終了を待って閉じる。
+    /// 設定と履歴は会話を止めてから表示し、録音の終了と接続先の確認を待って閉じる。
     private enum SheetPhase { case closed, opening, presented, closing }
     private var sheetPhase: SheetPhase = .closed
     private(set) var sheet: ConversationSheet = .settings(nil)
@@ -438,18 +438,20 @@ final class ConversationAppCoordinator {
 
     /// 設定と履歴のどちらからも、同じ経路で会話に戻る。
     func closeVoiceSettings() {
-        guard sheetPhase != .opening, sheetPhase != .closing, settingsModel?.calibration == nil else { return }
+        guard sheetPhase == .presented, settingsModel?.calibration == nil else { return }
         let recorder = wakePhraseRecorder?.isRecording == true ? wakePhraseRecorder : nil
-        sheetPhase = recorder == nil ? .closed : .closing
+        let checkConnection = destination == .conversation && sheet != .history
+        sheetPhase = recorder == nil && !checkConnection ? .closed : .closing
         updateWakePhraseRecorder()
         updateInactivity()
-        guard let recorder else {
+        guard sheetPhase == .closing else {
             resumeAfterSettings()
             return
         }
-        // 声で呼びかけを入力している途中なら、認識器と音声の session を手放し終わってから会話の聞き取りに戻る。
-        voiceSettingsTask = Task { @MainActor [weak self, recorder] in
-            await recorder.cancel()
+        // 呼びかけ録音の終了と接続先の切り替えが済むまで、会話の聞き取りを再開しない。
+        voiceSettingsTask = Task { @MainActor [weak self, viewModel] in
+            await recorder?.cancel()
+            if checkConnection { await viewModel.applyConnectionChange() }
             guard let self else { return }
             self.voiceSettingsTask = nil
             self.sheetPhase = .closed

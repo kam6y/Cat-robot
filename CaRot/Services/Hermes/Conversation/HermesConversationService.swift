@@ -729,6 +729,13 @@ actor HermesConversationService: ReplyGenerating, ConversationMemoryManaging, Mo
         if requestedEpoch == epoch { setState(.ready) }
     }
 
+    func selectChangedConnection() async -> Bool {
+        let requestedEpoch = epoch
+        guard let record, let current = await connection(), record.origin != current.origin,
+              let selected = await selectRecord(for: current, requestedEpoch: requestedEpoch) else { return false }
+        return isCurrent(selected)
+    }
+
     func prepareMemory() async throws {
         let requestedEpoch = epoch
         guard let current = await connection() else {

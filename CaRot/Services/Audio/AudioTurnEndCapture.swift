@@ -63,18 +63,18 @@ final class AudioTurnEndCapture: @unchecked Sendable {
     }
 
     /// tap から呼ぶ。バッファをコピーして queue に入れるだけで、変換や推論はしない。
-    func consume(_ buffer: AVAudioPCMBuffer, at timestamp: TimeInterval) {
+    func consume(_ buffer: AVReadOnlyAudioPCMBuffer, at timestamp: TimeInterval) {
         guard progress.admit(timestamp: timestamp) else {
             fail(AudioTurnModelError.invalidInput)
             return
         }
         guard buffer.frameLength > 0, gate.beginAudio() else { return }
         progress.noteEnqueued()
-        guard buffer.format == sourceFormat, let copy = Self.copy(buffer) else {
+        guard buffer.format == sourceFormat else {
             rejectAudio()
             return
         }
-        switch continuation.yield(AudioTurnEndChunk(buffer: copy, timestamp: timestamp)) {
+        switch continuation.yield(AudioTurnEndChunk(buffer: AVAudioPCMBuffer(copying: buffer), timestamp: timestamp)) {
         case .enqueued:
             break
         case .dropped, .terminated:
@@ -104,26 +104,9 @@ final class AudioTurnEndCapture: @unchecked Sendable {
         continuation.finish()
         onFailure(error)
     }
-
-    private static func copy(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        let frames = Int(buffer.frameLength)
-        let channels = Int(buffer.format.channelCount)
-        guard let source = buffer.floatChannelData,
-              let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength),
-              let destination = copy.floatChannelData else { return nil }
-        if buffer.format.isInterleaved {
-            destination[0].update(from: source[0], count: frames * channels)
-        } else {
-            for channel in 0..<channels {
-                destination[channel].update(from: source[channel], count: frames)
-            }
-        }
-        copy.frameLength = buffer.frameLength
-        return copy
-    }
 }
 
-/// tap が作った私有コピー。worker だけが読む。
+/// consume が作った私有コピー。worker だけが読む。
 private struct AudioTurnEndChunk: @unchecked Sendable {
     let buffer: AVAudioPCMBuffer
     let timestamp: TimeInterval

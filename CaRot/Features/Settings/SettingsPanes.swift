@@ -105,7 +105,7 @@ private struct WakePhraseSection: View {
     }
 }
 
-/// 設定「Hermes 接続」の右列。接続先（https の root）と API キーだけ（モデルと effort は「返答モデル」）。
+/// 設定「Hermes 接続」の右列。接続先（HTTPS のルートか /p/<profile>）と API キーだけ（モデルと effort は「返答モデル」）。
 /// 保存済みのキーは表示せず、入力欄にも戻さない。
 struct HermesConnectionSettingsPane: View {
     let settings: HermesConnectionSettings
@@ -129,7 +129,7 @@ struct HermesConnectionSettingsPane: View {
                     .accessibilityLabel("接続先")
                     .accessibilityIdentifier(ConversationSettingsIdentifier.hermesEndpointField.rawValue)
             } header: { Text("接続先") } footer: {
-                Text("https で始まる URL（パス・クエリなし）。iPhone 標準の証明書の確認を通る接続先だけに送ります。")
+                Text("HTTPS の URL を入力します。専用エージェントを使う場合は末尾に /p/catrobot のように名前を付けます。")
             }
             Section {
                 SecureField(settings.hasSavedKey(for: endpointText) ? "保存済み（変えるときだけ入力）" : "API キー", text: $draft.apiKey)
@@ -171,18 +171,18 @@ struct HermesConnectionSettingsPane: View {
         guard !isWorking else { return }
         let submitted = draft
         isWorking = true
+        let write = settings.beginSave(draft: submitted)
         Task {
             defer { isWorking = false }
-            guard draft.revision == submitted.revision else { return }
             do {
-                try await settings.save(draft: submitted)
+                try await write.value
                 guard draft.revision == submitted.revision, let saved = settings.endpoint,
                       saved == submitted.endpoint else { return }
                 draft.apiKey = ""
                 draft.endpointText = saved.absoluteString
                 status = (draft.revision, "保存しました。")
             } catch HermesConnectionSettings.SaveError.invalidEndpoint {
-                status = (submitted.revision, "接続先は https で始まる URL（パス・クエリなし）で入力してください。")
+                status = (submitted.revision, "HTTPS の URL を入力してください。末尾に /p/catrobot のように名前を付けられます。名前は半角の英小文字か数字で始め、2文字目からは - と _ も使えます（最大64文字）。")
             } catch HermesConnectionSettings.SaveError.invalidKey {
                 status = (submitted.revision, "API キーに使えない文字があります。空白や改行を含めずに入力してください。")
             } catch {

@@ -28,7 +28,7 @@
             buildForAnalyzing = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "01058FAA3827EA5B62F405E844D94AD1"
+               BlueprintIdentifier = "FFBDE7F94DEB30741CB79C717C7AC1BE"
                BuildableName = "CatRobotTests.xctest"
                BlueprintName = "CatRobotTests"
                ReferencedContainer = "container:CatRobot.xcodeproj">
@@ -57,7 +57,7 @@
             parallelizable = "NO">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "01058FAA3827EA5B62F405E844D94AD1"
+               BlueprintIdentifier = "FFBDE7F94DEB30741CB79C717C7AC1BE"
                BuildableName = "CatRobotTests.xctest"
                BlueprintName = "CatRobotTests"
                ReferencedContainer = "container:CatRobot.xcodeproj">

@@ -23,8 +23,6 @@ final class SpeechAudioConverterTests: XCTestCase {
         )
 
         XCTAssertEqual(output.count, 1)
-        // AnalyzerInput may materialize a new PCM buffer on newer iOS releases.
-        // Preserve the audio contract, not framework object identity.
         let actualBuffer = output[0].buffer
         XCTAssertEqual(actualBuffer.format, buffer.format)
         XCTAssertEqual(actualBuffer.frameLength, buffer.frameLength)
@@ -35,9 +33,24 @@ final class SpeechAudioConverterTests: XCTestCase {
             Array(UnsafeBufferPointer(start: expectedSamples, count: Int(buffer.frameLength)))
         )
         XCTAssertEqual(
-            output[0].bufferStartTime,
+            output[0].startTime,
             CMTime(value: 960, timescale: 48_000)
         )
+    }
+
+    func testAnalyzerInputKeepsTheFormatLengthAndStartTime() throws {
+        let format = makeAnalyzerFormat(sampleRate: 16_000)
+        let startTime = CMTime(value: 320, timescale: 16_000)
+        let chunk = SpeechAudioChunk(
+            buffer: makeBuffer(format: format, frameCount: 160),
+            startTime: startTime
+        )
+
+        let input = chunk.analyzerInput
+
+        XCTAssertEqual(input.bufferFormat, format)
+        XCTAssertEqual(input.bufferDuration, CMTime(value: 160, timescale: 16_000))
+        XCTAssertEqual(input.bufferStartTime, startTime)
     }
 
     func testMatchingFormatOmitsInvalidSampleTimestamp() throws {
@@ -52,7 +65,7 @@ final class SpeechAudioConverterTests: XCTestCase {
             at: AVAudioTime(hostTime: 1)
         )
 
-        XCTAssertNil(output[0].bufferStartTime)
+        XCTAssertNil(output[0].startTime)
     }
 
     func testTimestampWithSubHalfSampleRateIsOmitted() throws {
@@ -67,7 +80,7 @@ final class SpeechAudioConverterTests: XCTestCase {
             at: AVAudioTime(sampleTime: 1, atRate: 0.25)
         )
 
-        XCTAssertNil(output[0].bufferStartTime)
+        XCTAssertNil(output[0].startTime)
     }
 
     func testResamplesFortyEightKilohertzPCMToSixteenKilohertzPCM() throws {
@@ -92,7 +105,7 @@ final class SpeechAudioConverterTests: XCTestCase {
         let samples = try XCTUnwrap(convertedBuffer.int16ChannelData?[0])
         XCTAssertTrue(UnsafeBufferPointer(start: samples, count: Int(convertedBuffer.frameLength)).contains { $0 != 0 })
         XCTAssertEqual(
-            converted.bufferStartTime,
+            converted.startTime,
             CMTime(value: 4_800, timescale: 48_000)
         )
     }
@@ -116,7 +129,7 @@ final class SpeechAudioConverterTests: XCTestCase {
 
         let first = try XCTUnwrap(firstOutput.first)
         let second = try XCTUnwrap(secondOutput.first)
-        let firstStart = try XCTUnwrap(first.bufferStartTime)
+        let firstStart = try XCTUnwrap(first.startTime)
         let expectedSecondStart = CMTimeAdd(
             firstStart,
             CMTime(
@@ -124,7 +137,7 @@ final class SpeechAudioConverterTests: XCTestCase {
                 timescale: 16_000
             )
         )
-        XCTAssertEqual(second.bufferStartTime, expectedSecondStart)
+        XCTAssertEqual(second.startTime, expectedSecondStart)
     }
 
     func testOnlyFirstResampledBufferInitializesTimelineUntilFlushResetsIt() throws {
@@ -159,8 +172,8 @@ final class SpeechAudioConverterTests: XCTestCase {
             at: AVAudioTime(sampleTime: 48_000, atRate: 48_000)
         )
 
-        XCTAssertNil(first[0].bufferStartTime)
-        XCTAssertNil(second[0].bufferStartTime)
+        XCTAssertNil(first[0].startTime)
+        XCTAssertNil(second[0].startTime)
 
         _ = try converter.flush()
         let afterReset = try converter.convert(
@@ -168,7 +181,7 @@ final class SpeechAudioConverterTests: XCTestCase {
             at: AVAudioTime(sampleTime: 96_000, atRate: 48_000)
         )
         XCTAssertEqual(
-            afterReset[0].bufferStartTime,
+            afterReset[0].startTime,
             CMTime(value: 96_000, timescale: 48_000)
         )
     }
