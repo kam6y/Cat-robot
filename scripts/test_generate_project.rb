@@ -321,4 +321,20 @@ Dir.mktmpdir("cat-onnx-cleanup") do |dir|
   assert(code == 1 && remains && out.include?("could not remove"), "removal failure must fail loudly: #{out}")
 end
 
-assert(PROJECT_PATH.join("xcshareddata/xcschemes/SupertonicIntegrationDeviceTests.xcscheme").file?, "integration device scheme missing")
+{
+  "SupertonicIntegrationDeviceTests" => ["SUPER_INTEGRATION_TESTS"],
+  "AudioSessionDeviceTests" => ["SUPER_INTEGRATION_TESTS", "CAROT_AUDIO_TEST"]
+}.each do |name, environment_keys|
+  path = PROJECT_PATH.join("xcshareddata/xcschemes/#{name}.xcscheme")
+  assert(path.file?, "#{name} scheme missing")
+  document = REXML::Document.new(path.read)
+  action = REXML::XPath.first(document, "//TestAction")
+  environment = REXML::XPath.match(action, "EnvironmentVariables/EnvironmentVariable").select do |variable|
+    variable.attributes["value"] == "1" && variable.attributes["isEnabled"] == "YES"
+  end
+  selected = REXML::XPath.match(action, "Testables/TestableReference[@useTestSelectionWhitelist='YES']/SelectedTests/Test")
+  assert(action.attributes["buildConfiguration"] == "Debug", "#{name} must test the Debug build")
+  assert(action.attributes["shouldUseLaunchSchemeArgsEnv"] == "NO", "#{name} must use its own environment")
+  assert(environment.map { |variable| variable.attributes["key"] } == environment_keys, "#{name} environment mismatch")
+  assert(selected.map { |test| test.attributes["Identifier"] } == [name], "#{name} must run only its own tests")
+end

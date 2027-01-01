@@ -17,6 +17,16 @@ protocol SpeechAudioConverterBackend: AnyObject {
     func reset()
 }
 
+/// Converted audio before it is handed to the analyzer.
+struct SpeechAudioChunk {
+    let buffer: AVAudioPCMBuffer
+    let startTime: CMTime?
+
+    var analyzerInput: AnalyzerInput {
+        AnalyzerInput(buffer: buffer, bufferStartTime: startTime)
+    }
+}
+
 final class SpeechAudioConverter {
     typealias BackendFactory = (
         _ sourceFormat: AVAudioFormat,
@@ -75,12 +85,12 @@ final class SpeechAudioConverter {
     func convert(
         _ buffer: AVAudioPCMBuffer,
         at time: AVAudioTime?
-    ) throws -> [AnalyzerInput] {
+    ) throws -> [SpeechAudioChunk] {
         guard let backend else {
             return [
-                AnalyzerInput(
+                SpeechAudioChunk(
                     buffer: buffer,
-                    bufferStartTime: Self.makeTime(from: time)
+                    startTime: Self.makeTime(from: time)
                 ),
             ]
         }
@@ -97,7 +107,7 @@ final class SpeechAudioConverter {
             analyzerRate: analyzerFormat.sampleRate
         )
         hasPendingInput = true
-        var outputs: [AnalyzerInput] = []
+        var outputs: [SpeechAudioChunk] = []
         var pendingInput: AVAudioPCMBuffer? = buffer
         while true {
             let (status, outputBuffer) = try nextOutput(
@@ -110,10 +120,10 @@ final class SpeechAudioConverter {
             switch status {
             case .haveData:
                 guard outputBuffer.frameLength > 0 else { return outputs }
-                outputs.append(makeAnalyzerInput(from: outputBuffer))
+                outputs.append(makeChunk(from: outputBuffer))
             case .inputRanDry:
                 if outputBuffer.frameLength > 0 {
-                    outputs.append(makeAnalyzerInput(from: outputBuffer))
+                    outputs.append(makeChunk(from: outputBuffer))
                 }
                 return outputs
             case .endOfStream:
@@ -126,7 +136,7 @@ final class SpeechAudioConverter {
         }
     }
 
-    func flush() throws -> [AnalyzerInput] {
+    func flush() throws -> [SpeechAudioChunk] {
         guard let backend, hasPendingInput else { return [] }
         hasPendingInput = false
         defer {
@@ -135,7 +145,7 @@ final class SpeechAudioConverter {
             timelineInitializationAttempted = false
         }
 
-        var outputs: [AnalyzerInput] = []
+        var outputs: [SpeechAudioChunk] = []
         while true {
             let (status, outputBuffer) = try nextOutput(
                 from: backend,
@@ -146,7 +156,7 @@ final class SpeechAudioConverter {
             switch status {
             case .haveData, .inputRanDry:
                 guard outputBuffer.frameLength > 0 else { return outputs }
-                outputs.append(makeAnalyzerInput(from: outputBuffer))
+                outputs.append(makeChunk(from: outputBuffer))
             case .endOfStream:
                 return outputs
             case .error:
@@ -179,9 +189,9 @@ final class SpeechAudioConverter {
         return (outcome.status, outputBuffer)
     }
 
-    private func makeAnalyzerInput(
+    private func makeChunk(
         from buffer: AVAudioPCMBuffer
-    ) -> AnalyzerInput {
+    ) -> SpeechAudioChunk {
         let startTime = nextOutputTime
         if let startTime {
             nextOutputTime = CMTimeAdd(
@@ -192,7 +202,7 @@ final class SpeechAudioConverter {
                 )
             )
         }
-        return AnalyzerInput(buffer: buffer, bufferStartTime: startTime)
+        return SpeechAudioChunk(buffer: buffer, startTime: startTime)
     }
 
     private static func isSupportedPCMFormat(_ format: AVAudioFormat) -> Bool {

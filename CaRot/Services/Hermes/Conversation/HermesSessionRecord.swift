@@ -5,14 +5,15 @@ struct HermesConnection: Equatable, Sendable {
     let endpoint: URL
     let credential: HermesCredential
 
-    /// 鍵と session を結びつける単位（scheme・host・port）。path の違いは同じ origin とみなさない設定側で弾く。
+    /// キー、モデル選択、会話を分ける保存用識別子。ルートは従来どおり、名前付きなら /p/<profile> も含む。
     var origin: String { Self.origin(of: endpoint) }
 
     static func origin(of url: URL) -> String {
         let scheme = url.scheme?.lowercased() ?? ""
         let host = url.host?.lowercased() ?? ""
         let port = url.port.map { ":\($0)" } ?? ""
-        return "\(scheme)://\(host)\(port)"
+        let path = url.path == "/" ? "" : url.path
+        return "\(scheme)://\(host)\(port)\(path)"
     }
 }
 

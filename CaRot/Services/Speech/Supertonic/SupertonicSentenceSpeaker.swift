@@ -73,7 +73,7 @@ final class SupertonicSentenceSpeaker: SentenceSpeechSpeaking {
                         continue
                     }
                     onInput?(ready.sentence.original, ready.spoken)
-                    let events = try await player.play(ready.pcm)
+                    let events = try await SupertonicErrorMapper.mapping { [player] in try await player.play(ready.pcm) }
                     if prefetch {
                         current = try await playAndPrefetch(events, ready.sentence, channel, selected, pair.continuation)
                     } else {

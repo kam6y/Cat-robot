@@ -125,11 +125,7 @@ actor LiveSpeechCaptureDriver: SpeechCaptureDriving {
         runPhase.didStart()
 
         let audioTurnCapture = self.audioTurnCapture
-        inputNode.installTap(
-            onBus: 0,
-            bufferSize: 1_024,
-            format: sourceFormat
-        ) { buffer, time in
+        try inputNode.installCaptureTap(format: sourceFormat) { buffer, time in
             audioTurnCapture?.consume(buffer, at: ProcessInfo.processInfo.systemUptime)
             tapBridge.consume(buffer, at: time)
         }
@@ -249,6 +245,23 @@ actor LiveSpeechCaptureDriver: SpeechCaptureDriving {
     }
 }
 
+extension AVAudioNode {
+    /// Passes on a copy of each read-only tap buffer that stays valid after the callback returns.
+    /// `AudioTurnEndCapture` copies it again because its worker reads it while speech conversion may still hold this one.
+    func installCaptureTap(
+        format: AVAudioFormat,
+        consume: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void
+    ) throws(ConversationServiceError) {
+        do {
+            try installAudioTap(onBus: 0, bufferSize: 1_024, format: format) { buffer, time in
+                consume(AVAudioPCMBuffer(copying: buffer), time)
+            }
+        } catch {
+            throw .speechCaptureFailed
+        }
+    }
+}
+
 private final class SpeechTapBridge: @unchecked Sendable {
     private let lock = NSLock()
     private let converter: SpeechAudioConverter
@@ -273,8 +286,8 @@ private final class SpeechTapBridge: @unchecked Sendable {
         lock.lock()
         if isAcceptingBuffers {
             do {
-                for input in try converter.convert(buffer, at: time) {
-                    _ = inputContinuation.yield(input)
+                for chunk in try converter.convert(buffer, at: time) {
+                    _ = inputContinuation.yield(chunk.analyzerInput)
                 }
             } catch {
                 isAcceptingBuffers = false
@@ -302,8 +315,8 @@ private final class SpeechTapBridge: @unchecked Sendable {
         }
         isAcceptingBuffers = false
         do {
-            for input in try converter.flush() {
-                _ = inputContinuation.yield(input)
+            for chunk in try converter.flush() {
+                _ = inputContinuation.yield(chunk.analyzerInput)
             }
             finishInputLocked()
         } catch {

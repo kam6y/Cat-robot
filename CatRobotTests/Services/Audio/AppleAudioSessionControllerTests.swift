@@ -50,7 +50,7 @@ final class AppleAudioSessionControllerTests: XCTestCase {
 
         _ = controller.events
 
-        XCTAssertEqual(center.addObserverCallCount, 2)
+        XCTAssertEqual(center.addObserverCallCount, 3)
     }
 
     func testMultipleEventStreamsShareOneNotificationObservation() {
@@ -64,11 +64,11 @@ final class AppleAudioSessionControllerTests: XCTestCase {
         _ = controller.events
         _ = controller.events
 
-        XCTAssertEqual(center.addObserverCallCount, 2)
+        XCTAssertEqual(center.addObserverCallCount, 3)
         XCTAssertEqual(session.volumeObservationCount, 1)
     }
 
-    func testActivateUsesPlayAndRecordDefaultModeSpeakerAndBluetoothHFP() async throws {
+    func testActivationAllowsBluetoothCallsAndMediaWithSpeakerFallback() async throws {
         let session = FakeAudioSession()
         let controller = AppleAudioSessionController(
             session: session,
@@ -81,7 +81,7 @@ final class AppleAudioSessionControllerTests: XCTestCase {
             .init(
                 category: .playAndRecord,
                 mode: .default,
-                options: [.defaultToSpeaker, .allowBluetoothHFP]
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
             ),
         ])
         XCTAssertEqual(session.activationCalls, [
@@ -178,24 +178,8 @@ final class AppleAudioSessionControllerTests: XCTestCase {
         try await controller.activate()
         let events = controller.events
 
-        center.post(
-            name: AVAudioSession.interruptionNotification,
-            object: session.object,
-            userInfo: [
-                AVAudioSessionInterruptionTypeKey:
-                    AVAudioSession.InterruptionType.began.rawValue,
-            ]
-        )
-        center.post(
-            name: AVAudioSession.interruptionNotification,
-            object: session.object,
-            userInfo: [
-                AVAudioSessionInterruptionTypeKey:
-                    AVAudioSession.InterruptionType.ended.rawValue,
-                AVAudioSessionInterruptionOptionKey:
-                    AVAudioSession.InterruptionOptions.shouldResume.rawValue,
-            ]
-        )
+        center.postDeactivation(.system, for: session.object)
+        center.postResumption(.shouldResume, for: session.object)
 
         let received = try await collect(events, count: 2)
         XCTAssertEqual(received, [
@@ -208,7 +192,7 @@ final class AppleAudioSessionControllerTests: XCTestCase {
         )
     }
 
-    func testInterruptionEndWithoutOptionsPublishesShouldResumeFalse() async throws {
+    func testShouldNotResumeRecommendationWithoutPriorInterruptionDoesNotActivate() async throws {
         let center = NotificationCenter()
         let session = FakeAudioSession()
         let controller = AppleAudioSessionController(
@@ -217,21 +201,14 @@ final class AppleAudioSessionControllerTests: XCTestCase {
         )
         let events = controller.events
 
-        center.post(
-            name: AVAudioSession.interruptionNotification,
-            object: session.object,
-            userInfo: [
-                AVAudioSessionInterruptionTypeKey:
-                    AVAudioSession.InterruptionType.ended.rawValue,
-            ]
-        )
+        center.postResumption(.shouldNotResume, for: session.object)
 
         let received = try await collect(events, count: 1)
         XCTAssertEqual(received, [.interruptionEnded(shouldResume: false)])
         XCTAssertTrue(session.activationCalls.isEmpty)
     }
 
-    func testMalformedAndUnknownInterruptionTypesAreIgnored() async throws {
+    func testAppDeactivationAndMalformedSessionContextsAreIgnored() async throws {
         let center = NotificationCenter()
         let session = FakeAudioSession()
         let controller = AppleAudioSessionController(
@@ -240,19 +217,18 @@ final class AppleAudioSessionControllerTests: XCTestCase {
         )
         let events = controller.events
 
+        center.postDeactivation(.app, for: session.object)
+        center.post(name: AVAudioSession.didBecomeInactiveNotification, object: session.object)
         center.post(
-            name: AVAudioSession.interruptionNotification,
-            object: session.object
-        )
-        center.post(
-            name: AVAudioSession.interruptionNotification,
+            name: AVAudioSession.didBecomeInactiveNotification,
             object: session.object,
-            userInfo: [AVAudioSessionInterruptionTypeKey: "began"]
+            userInfo: [AVAudioSession.deactivationContextKey: "system"]
         )
+        center.post(name: AVAudioSession.resumptionRecommendationNotification, object: session.object)
         center.post(
-            name: AVAudioSession.interruptionNotification,
+            name: AVAudioSession.resumptionRecommendationNotification,
             object: session.object,
-            userInfo: [AVAudioSessionInterruptionTypeKey: UInt.max]
+            userInfo: [AVAudioSession.resumptionContextKey: true]
         )
         center.post(
             name: AVAudioSession.routeChangeNotification,
@@ -267,7 +243,7 @@ final class AppleAudioSessionControllerTests: XCTestCase {
         XCTAssertEqual(received, [.routeChanged])
     }
 
-    func testCategoryAndMalformedRouteChangesAreIgnoredButPhysicalChangesPublish() async throws {
+    func testConfigurationAndMalformedRouteChangesAreIgnoredButPhysicalChangesPublish() async throws {
         let center = NotificationCenter()
         let session = FakeAudioSession()
         let controller = AppleAudioSessionController(
@@ -276,14 +252,14 @@ final class AppleAudioSessionControllerTests: XCTestCase {
         )
         let ignoredEvents = controller.events
 
-        center.post(
-            name: AVAudioSession.routeChangeNotification,
-            object: session.object,
-            userInfo: [
-                AVAudioSessionRouteChangeReasonKey:
-                    AVAudioSession.RouteChangeReason.categoryChange.rawValue,
-            ]
-        )
+        let configurationReasons: [AVAudioSession.RouteChangeReason] = [.categoryChange, .routeConfigurationChange]
+        for reason in configurationReasons {
+            center.post(
+                name: AVAudioSession.routeChangeNotification,
+                object: session.object,
+                userInfo: [AVAudioSessionRouteChangeReasonKey: reason.rawValue]
+            )
+        }
         center.post(
             name: AVAudioSession.routeChangeNotification,
             object: session.object
@@ -298,14 +274,7 @@ final class AppleAudioSessionControllerTests: XCTestCase {
             object: session.object,
             userInfo: [AVAudioSessionRouteChangeReasonKey: UInt.max]
         )
-        center.post(
-            name: AVAudioSession.interruptionNotification,
-            object: session.object,
-            userInfo: [
-                AVAudioSessionInterruptionTypeKey:
-                    AVAudioSession.InterruptionType.began.rawValue,
-            ]
-        )
+        center.postDeactivation(.system, for: session.object)
 
         let receivedAfterIgnoredChanges = try await collect(
             ignoredEvents,
@@ -321,7 +290,6 @@ final class AppleAudioSessionControllerTests: XCTestCase {
             .override,
             .wakeFromSleep,
             .noSuitableRouteForCategory,
-            .routeConfigurationChange,
         ]
         for reason in physicalReasons {
             center.post(
@@ -350,22 +318,10 @@ final class AppleAudioSessionControllerTests: XCTestCase {
         )
         let events = controller.events
 
-        center.post(
-            name: AVAudioSession.interruptionNotification,
-            object: NSObject(),
-            userInfo: [
-                AVAudioSessionInterruptionTypeKey:
-                    AVAudioSession.InterruptionType.began.rawValue,
-            ]
-        )
-        center.post(
-            name: AVAudioSession.interruptionNotification,
-            object: session.object,
-            userInfo: [
-                AVAudioSessionInterruptionTypeKey:
-                    AVAudioSession.InterruptionType.ended.rawValue,
-            ]
-        )
+        let other = NSObject()
+        center.postDeactivation(.system, for: other)
+        center.postResumption(.shouldResume, for: other)
+        center.postResumption(.shouldNotResume, for: session.object)
 
         let received = try await collect(events, count: 1)
         XCTAssertEqual(received, [.interruptionEnded(shouldResume: false)])
@@ -381,14 +337,7 @@ final class AppleAudioSessionControllerTests: XCTestCase {
         let first = AudioEventCollector(stream: controller.events)
         let second = AudioEventCollector(stream: controller.events)
 
-        center.post(
-            name: AVAudioSession.interruptionNotification,
-            object: session.object,
-            userInfo: [
-                AVAudioSessionInterruptionTypeKey:
-                    AVAudioSession.InterruptionType.began.rawValue,
-            ]
-        )
+        center.postDeactivation(.system, for: session.object)
 
         let didBroadcast = await eventually {
             first.events == [.interruptionBegan]
@@ -398,14 +347,7 @@ final class AppleAudioSessionControllerTests: XCTestCase {
         let didCancelFirst = await first.cancelAndWait()
         XCTAssertTrue(didCancelFirst)
 
-        center.post(
-            name: AVAudioSession.interruptionNotification,
-            object: session.object,
-            userInfo: [
-                AVAudioSessionInterruptionTypeKey:
-                    AVAudioSession.InterruptionType.ended.rawValue,
-            ]
-        )
+        center.postResumption(.shouldNotResume, for: session.object)
 
         let didKeepSecondSubscriber = await eventually {
             second.events == [
@@ -458,21 +400,40 @@ final class AppleAudioSessionControllerTests: XCTestCase {
 
         let didReleaseController = await eventually { weakController == nil }
         XCTAssertTrue(didReleaseController)
-        XCTAssertEqual(center.removeObserverCallCount, 2)
+        XCTAssertEqual(center.removeObserverCallCount, 3)
         XCTAssertNil(session.lastVolumeObservation, "Controller teardown must release its volume observation")
         let didFinishStream = await collector.waitUntilFinished()
         XCTAssertTrue(didFinishStream)
 
-        center.post(
-            name: AVAudioSession.interruptionNotification,
-            object: session.object,
-            userInfo: [
-                AVAudioSessionInterruptionTypeKey:
-                    AVAudioSession.InterruptionType.began.rawValue,
-            ]
-        )
+        center.postDeactivation(.system, for: session.object)
         session.setOutputVolume(0)
         XCTAssertTrue(collector.events.isEmpty)
+    }
+}
+
+private struct FakeDeactivationContext: AudioDeactivationContext {
+    let source: AVAudioSession.DeactivationSource
+}
+
+private struct FakeResumptionContext: AudioResumptionContext {
+    let recommendation: AVAudioSession.ResumptionRecommendation
+}
+
+private extension NotificationCenter {
+    func postDeactivation(_ source: AVAudioSession.DeactivationSource, for object: NSObject) {
+        post(
+            name: AVAudioSession.didBecomeInactiveNotification,
+            object: object,
+            userInfo: [AVAudioSession.deactivationContextKey: FakeDeactivationContext(source: source)]
+        )
+    }
+
+    func postResumption(_ recommendation: AVAudioSession.ResumptionRecommendation, for object: NSObject) {
+        post(
+            name: AVAudioSession.resumptionRecommendationNotification,
+            object: object,
+            userInfo: [AVAudioSession.resumptionContextKey: FakeResumptionContext(recommendation: recommendation)]
+        )
     }
 }
 

@@ -52,9 +52,13 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 - **Supertonic**: 端末内の読み上げ。
   - `SupertonicSentenceSpeaker` は 1 返答につき推論を 1 本だけ走らせ、先読みは次の 1 文だけ。定型句の単発の `speak` は先読みしない（`prefetch: false`）。
   - 読み上げ直前だけ `iPhone` →「アイフォーン」、`Bluetooth` →「ブルートゥース」に補正する。URL・メール・コード・識別子の一部と、保存・表示用の原文は変更しない。
-  - `SupertonicEngine` は ONNX を動かす。`PCMPlayer` は `started` と `finished` だけを出す（`willSpeak` は出さない）。
-  - native の各段階（準備・読み変換・合成）は `SupertonicErrorMapper.mapping` を通す。`CancellationError` は `.cancelled` にし、それ以外のエラーは `map` で会話のエラーに変換する（`map` に直接渡した `CancellationError` は `.speechSynthesisFailed` になる）。
+  - `SupertonicEngine` は ONNX を動かす。`PCMPlayer` は通常再生時に `started` と `finished` を、停止時には `cancelled` を出す（`willSpeak` は出さない）。接続、エンジン起動、再生開始のどこで失敗しても、ノードとエンジンを止めてエラーを返す。
+  - 各段階（準備・読み変換・合成・再生の開始）は `SupertonicErrorMapper.mapping` を通す。`CancellationError` は `.cancelled` にし、それ以外のエラーは `map` で会話のエラーに変換する（`map` に直接渡した `CancellationError` は `.speechSynthesisFailed` になる）。
 - **聞き取り**: `AppleSpeechRecognizer`（Speech framework）、`SpeechAssetPreparer`、`AppleAudioSessionController`（割り込みと route の変更を知らせる）。
+  - 会話中は Bluetooth の通話用経路（HFP）と再生用経路（A2DP）をどちらも許可する。A2DP のときは iPhone のマイクなど別の入力を使う。外部出力がないときは本体スピーカーを使う。
+  - `AppleAudioSessionController` は `didBecomeInactiveNotification` のうちシステムが停止した場合だけを割り込みとして伝える。アプリ自身の停止は無視する。`resumptionRecommendationNotification` は再開の推奨を伝える。会話画面は割り込みや出力先の変更で一時停止し、推奨が届いてもタップを待つ。
+  - `routeConfigurationChange` は出力先を変えずに設定が変わったことを示すため、会話を一時停止しない。例えば A2DP では音声セッションの開始・停止だけでもこの通知が届く。
+  - `LiveSpeechCaptureDriver` は `installAudioTap` の読み取り専用バッファをコールバック内でコピーし、音声認識用の変換と発話終了判定に渡す。発話終了判定は別の worker で読むため、自分用にもう一度コピーする。
 
 ## 返答と会話の記録（Hermes）
 
@@ -69,7 +73,7 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
   - Hermes が明示した `unknown` は後続を止める。端末は該当する会話を一時停止する。「再試行」は状態を照会する。実行情報がそろうと「保留を解除…」を選べる。確認後に接続・会話・run・受付 ID・実行世代を照合し、同じ対象だけを `POST /v1/runs/{id}/resolve-unknown` で解除する。受領が不明でも自動再送はしない。GET で終端か明示的な `run_not_found` を確認してから会話履歴を読み直す。入力を送り直すことはない。実行情報が欠ける場合や復旧できない場合は「新しい会話を始める」も使える。
   - 返事の上限は90秒。送信や状態照会で通信障害が最初の失敗から15秒以上続くと、次の失敗時に接続の案内へ移る。個々の要求にも待ち時間がある。照会成功や本文の進行で計り直す。通信断だけでは対象の run を止めず、受領の有無を記録に残す。時間切れは「新しい会話を始める」からも抜けられる。
   - 通常の返事は 1 run で完了する。先頭の端末操作の行がそろうと、`HermesDeviceActions` が指示を読み取り、`RobotDeviceActionPerformer` がその返事のターンで首振りや表情の変更を始める。撮影指示があれば、取得結果と任意の JPEG 1 枚を同じ session の 2 回目の run に送り、その答えを読み上げる。画像の送信は 1 回目の完了前から始められる。同じ指示を最終出力でも受けた場合は実行済みの操作を引き継ぐ。再送には同じ入力とキーを使い、撮影を繰り返さない。
-- **`HermesConnectionSettings`**: 接続先は https の root だけ（userinfo・path・query・fragment・IPv6 リテラルは拒否、scheme と host は小文字、443 は省く）を UserDefaults、API キーは Keychain（service `com.kamby.CatRobot.hermes`、account = origin）に置く。保存は「確かめる → キーをその origin へ → URL」の順で、キーを保存できなければ前の設定を残す。別の origin へ前のキーを送らない。通信は `HermesURLSessionTransport`（OS 標準の証明書の確認、redirect を追わない、cookie と cache なし）。
+- **`HermesConnectionSettings`** は HTTPS のルートと `/p/<profile>` を受け付け、正規化した URL を UserDefaults に保存する。保存用の識別子 `origin` は既存のルート URL と互換にし、名前付きではプロファイルのパスも含める。Keychain（service `com.kamby.CatRobot.hermes`、account = origin）、会話、モデル選択をこの単位で分ける。キーを保存できなければ前の設定を残す。通信は `HermesURLSessionTransport`（OS 標準の証明書の確認、redirect を追わない、cookie と cache なし）。
   - `models`（`HermesModelSettings`）: 設定の「返答モデル」で選ぶモデルと effort。候補は `HermesRunClient.modelCatalog`（`GET /api/model/options?include_unconfigured=false`、明示の再取得だけ `refresh=true`。ほかの一覧には切り替えない）を、返事と同じ transport で読む（`ConversationComposition.live` が共有する）。未認証の行・`unavailable_models`・空の行は除き、既定の行は `is_current` か `aliases` で解く（custom provider の `custom:<key>`）。effort は Hermes の標準の段階とオフで、`capabilities[model].reasoning == false` なら出さず、`can_disable_reasoning == false` ならオフを出さない（Hermes はモデルごとの段階を返さない）。選択は origin ごとに UserDefaults（`hermesRunOptions.<origin>`）。接続先かキーを保存・削除したら前の候補と読み込み中の結果を捨てる。通常取得の候補に無いモデルは保持し、手動で再取得した候補にも無いモデルは既定に戻し、401 を受けた接続は明示の再取得かキーの変更まで自動で読み直さない（会話の拒否の記録には触れない）。
 - **声の宛先判定**は端末の中だけで行い、そのための通信はしません。`AddresseePolicy` は間投詞だけの発話を捨て、設定の呼びかけの言葉（`SpeechVoiceSettings.wakePhrase`、初期値「キャロット」）を発話の単語の区切りに沿って、文の頭・途中・最後のどこでも照合します（読みに直して比べるので「きゃろっと」の書き起こしにも一致し、単語の途中だけの一致は除く）。言葉だけなら `.wakeOnly`、言葉を含むか、顔が向いているか、会話継続窓の中なら全文で `.accept`、それ以外は `.ignore` で、捨てた発話はどこにも送りません。
 - **呼びかけの言葉の入力**: 設定「声と待機時間」の欄で、文字か声で入れ、入力欄で確かめてから `saveWakePhrase` で保存する。声は `WakePhraseRecorder` が会話と同じ認識器・audio session・マイクの許可で一回だけ聞き取り、確定した書き起こし・言い終わり・8 秒のどれかで止める（stop で確定した書き起こしも読む）。使えるのは `ConversationAppCoordinator` が会話を止めて設定を出し切ってから、閉じ始めるか前面を離れるまでの間だけ（権限の確認中に場面が inactive になったときは答えを待つ）。設定を閉じるときに録音中なら、マイクを手放し終わるのを待ってから会話の聞き取りを再開し、別のカテゴリへ移るときは録音だけを止める。

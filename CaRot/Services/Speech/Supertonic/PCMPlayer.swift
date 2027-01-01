@@ -9,13 +9,18 @@ protocol PCMPlaying: Sendable {
 
 @MainActor
 final class PCMPlayer: PCMPlaying {
-    private let engine = AVAudioEngine()
+    private let engine: AVAudioEngine
     private let node = AVAudioPlayerNode()
     private var active: (id: UUID, continuation: AsyncThrowingStream<SpeechEvent, Error>.Continuation)?
     private var startMonitor: Task<Void, Never>?
-    init() { engine.attach(node) }
+    init(engine: AVAudioEngine = AVAudioEngine()) {
+        self.engine = engine
+        engine.attach(node)
+    }
 
-    func play(_ pcm: SpeechPCM) async throws -> AsyncThrowingStream<SpeechEvent, Error> {
+    /// Synchronous, so the played-back callback cannot run before `active` is set.
+    func play(_ pcm: SpeechPCM) throws -> AsyncThrowingStream<SpeechEvent, Error> {
+        try Task.checkCancellation()
         guard active == nil else { throw ConversationServiceError.speechSynthesisFailed }
         try pcm.validate()
         guard let format = AVAudioFormat(standardFormatWithSampleRate: pcm.sampleRate, channels: 1),
@@ -23,23 +28,29 @@ final class PCMPlayer: PCMPlaying {
               let channel = buffer.floatChannelData?[0] else { throw SupertonicError.invalidPCM }
         buffer.frameLength = buffer.frameCapacity
         pcm.samples.withUnsafeBufferPointer { source in channel.update(from: source.baseAddress!, count: source.count) }
-        engine.connect(node, to: engine.mainMixerNode, format: format)
-        engine.prepare()
-        try engine.start()
         let id = UUID()
+        do {
+            try engine.connectNode(node, to: engine.mainMixerNode, format: format)
+            engine.prepare()
+            try engine.start()
+            node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                Task { @MainActor in self?.finish(id: id, event: .finished) }
+            }
+            try node.playAudio()
+        } catch {
+            node.stop(); engine.stop()
+            throw error
+        }
         let pair = AsyncThrowingStream<SpeechEvent, Error>.makeStream()
         active = (id, pair.continuation)
         pair.continuation.onTermination = { [weak self] _ in
             Task { @MainActor in self?.finish(id: id, event: .cancelled) }
         }
-        node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            Task { @MainActor in self?.finish(id: id, event: .finished) }
-        }
-        node.play()
         startMonitor = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self, self.active?.id == id else { return }
-                if let render = self.node.lastRenderTime,
+                // Before the first render neither time may be valid, and playerTime then raises an exception.
+                if let render = self.node.lastRenderTime, render.isSampleTimeValid || render.isHostTimeValid,
                    let time = self.node.playerTime(forNodeTime: render), time.sampleTime > 0 {
                     self.active?.continuation.yield(.started)
                     return

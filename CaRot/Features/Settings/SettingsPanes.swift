@@ -105,7 +105,7 @@ private struct WakePhraseSection: View {
     }
 }
 
-/// 設定「Hermes 接続」の右列。接続先（https の root）と API キーだけ（モデルと effort は「返答モデル」）。
+/// 設定「Hermes 接続」の右列。接続先（HTTPS のルートか /p/<profile>）と API キーだけ（モデルと effort は「返答モデル」）。
 /// 保存済みのキーは表示せず、入力欄にも戻さない。
 struct HermesConnectionSettingsPane: View {
     let settings: HermesConnectionSettings
@@ -129,7 +129,7 @@ struct HermesConnectionSettingsPane: View {
                     .accessibilityLabel("接続先")
                     .accessibilityIdentifier(ConversationSettingsIdentifier.hermesEndpointField.rawValue)
             } header: { Text("接続先") } footer: {
-                Text("https で始まる URL（パス・クエリなし）。iPhone 標準の証明書の確認を通る接続先だけに送ります。")
+                Text("HTTPS の URL を入力します。専用エージェントを使う場合は末尾に /p/catrobot のように名前を付けます。")
             }
             Section {
                 SecureField(settings.hasSavedKey(for: endpointText) ? "保存済み（変えるときだけ入力）" : "API キー", text: $draft.apiKey)
@@ -182,7 +182,7 @@ struct HermesConnectionSettingsPane: View {
                 draft.endpointText = saved.absoluteString
                 status = (draft.revision, "保存しました。")
             } catch HermesConnectionSettings.SaveError.invalidEndpoint {
-                status = (submitted.revision, "接続先は https で始まる URL（パス・クエリなし）で入力してください。")
+                status = (submitted.revision, "HTTPS の URL を入力してください。末尾には /p/ とエージェント名だけを付けられます。")
             } catch HermesConnectionSettings.SaveError.invalidKey {
                 status = (submitted.revision, "API キーに使えない文字があります。空白や改行を含めずに入力してください。")
             } catch {

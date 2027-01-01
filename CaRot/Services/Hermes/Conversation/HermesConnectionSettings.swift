@@ -1,8 +1,8 @@
 import Foundation
 import Observation
 
-/// 通常会話の接続設定。接続先は https の root（scheme・host・port）だけを UserDefaults に置き、
-/// API キーは Keychain に接続先の origin ごとに置く（別の接続先へ古いキーを送らない）。
+/// 通常会話の接続設定。接続先は HTTPS のルートか /p/<profile> を UserDefaults に置き、
+/// API キーは Keychain にプロファイルを含む接続先ごとに置く。
 /// 会話はターンごとに `connection()` を読む。保存直後のターンからそのまま効く。
 /// モデルと effort の選択（`models`）も接続先の origin ごとに置き、候補は同じ transport でその接続先から読む。
 @MainActor @Observable
@@ -67,19 +67,22 @@ final class HermesConnectionSettings {
         KeychainHermesCredentialStore(service: KeychainHermesCredentialStore.conversationService, account: origin)
     }
 
-    /// https の root だけを受け付け、scheme と host を小文字に、既定の 443 を省いた形にそろえる（同じ相手に origin を 1 つ）。
-    /// userinfo・path・query・fragment、IPv6 リテラル、範囲外の port は受け付けない（キーを別の場所へ送らないため）。
+    /// HTTPS のルートと Hermes の /p/<profile> だけを許可し、末尾の / と既定の 443 を省く。
     nonisolated static func endpoint(from text: String) -> URL? {
         guard let parts = URLComponents(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
               parts.scheme?.lowercased() == "https",
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
-              parts.path.isEmpty || parts.path == "/",
               let host = parts.host?.lowercased(), isHostName(host) else { return nil }
         if let port = parts.port, !(1...65535).contains(port) { return nil }
         var root = URLComponents()
         root.scheme = "https"
         root.host = host
         root.port = parts.port == 443 ? nil : parts.port
+        let path = parts.percentEncodedPath
+        if !path.isEmpty && path != "/" {
+            guard let match = path.wholeMatch(of: #//p/([a-z0-9][a-z0-9_-]{0,63})/?/#) else { return nil }
+            root.path = "/p/\(match.1)"
+        }
         return root.url
     }
 

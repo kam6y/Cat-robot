@@ -2,7 +2,7 @@ import Security
 import XCTest
 @testable import CatRobot
 
-/// 通常会話の接続設定。接続先は https の root だけ、キーは接続先の origin ごとに保存し、ターンごとに読む。
+/// 通常会話の接続設定。キーはプロファイルを含む接続先ごとに保存し、ターンごとに読む。
 @MainActor
 final class HermesConnectionSettingsTests: XCTestCase {
     private struct Fixture {
@@ -33,6 +33,49 @@ final class HermesConnectionSettingsTests: XCTestCase {
         for (input, expected) in cases {
             XCTAssertEqual(HermesConnectionSettings.endpoint(from: input)?.absoluteString, expected, input)
         }
+    }
+
+    func testProfileURLsAcceptOnlyAnUnescapedHermesProfileName() throws {
+        let root = "https://hermes.example"
+        for name in ["catrobot", "agent_1-2", String(repeating: "a", count: 64)] {
+            let url = try XCTUnwrap(HermesConnectionSettings.endpoint(from: "HTTPS://HERMES.example:443/p/\(name)/"))
+            XCTAssertEqual(url.absoluteString, root + "/p/" + name)
+            XCTAssertEqual(HermesConnection.origin(of: url), url.absoluteString)
+        }
+        for path in ["/p", "/p/", "/p/-a", "/p/a.b", "/p/../a", "/p/a//", "/p/a/v1", "/p/%61",
+                     "/p/%2F", "/p/a%2Fb", "/p/a?q=1", "/p/a#x", "/p/" + String(repeating: "a", count: 65)] {
+            XCTAssertNil(HermesConnectionSettings.endpoint(from: root + path), path)
+        }
+    }
+
+    func testSwitchingProfileOnSameHostSeparatesCredentialsAcrossRestarts() async throws {
+        let f = makeFixture(); defer { f.tearDown() }
+        let root = "https://hermes.example"
+        let robot = root + "/p/catrobot"
+        try await f.settings.save(endpointText: root, apiKey: "default-key")
+        f.settings.models.select(effort: .high)
+        var draft = HermesConnectionSettings.Draft(endpointText: root)
+        draft.apiKey = "unsaved-key"
+        draft.endpointText = robot
+        XCTAssertEqual(draft.apiKey, "")
+        try await f.settings.save(draft: draft)
+        let missing = await f.settings.connection()
+        XCTAssertNil(missing)
+        XCTAssertNil(f.settings.models.current.effort)
+        XCTAssertFalse(f.settings.hasSavedKey)
+        try await f.settings.save(endpointText: robot, apiKey: "robot-key")
+        let selected = await f.settings.connection()
+        XCTAssertEqual(selected, connection(robot, "robot-key"))
+        XCTAssertEqual(selected?.origin, robot)
+        XCTAssertFalse(f.settings.hasSavedKey(for: root))
+        let keys = f.keys
+        let reloaded = HermesConnectionSettings(defaults: f.defaults, credentials: { keys.store(for: $0) })
+        let restored = await reloaded.connection()
+        XCTAssertEqual(restored, selected)
+        try await f.settings.save(endpointText: root, apiKey: "")
+        let original = await f.settings.connection()
+        XCTAssertEqual(original, connection(root, "default-key"))
+        XCTAssertEqual(f.settings.models.current.effort, .high)
     }
 
     func testEndpointsThatCouldSendTheKeySomewhereElseAreRefused() {

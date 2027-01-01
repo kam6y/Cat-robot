@@ -168,7 +168,7 @@ final class ConversationViewModelTests: XCTestCase {
         await h.sut.shutdown()
     }
 
-    func testAudioPauseIndicatesThatTappingResumesConversation() async {
+    func testAudioPauseWaitsForATapThenListensToANewCapture() async {
         for event in [AudioSessionEvent.interruptionBegan, .routeChanged] {
             let h = ConversationHarness()
             await h.sut.startConversation()
@@ -178,9 +178,16 @@ final class ConversationViewModelTests: XCTestCase {
             XCTAssertEqual(h.sut.viewState.statusChips, [.paused])
             await h.sut.handleAudioSessionEvent(.interruptionEnded(shouldResume: true))
             XCTAssertTrue(h.sut.viewState.isAwaitingTapToResume)
+            let startsBeforeTap = await h.recognizer.startCount
+            XCTAssertEqual(startsBeforeTap, 1)
             await h.sut.toggleListening()
             XCTAssertEqual(h.sut.viewState.phase, .listening)
             XCTAssertFalse(h.sut.viewState.isAwaitingTapToResume)
+            let startsAfterTap = await h.recognizer.startCount
+            XCTAssertEqual(startsAfterTap, 2)
+            await h.recognizer.emit(.provisional("聞こえる？"))
+            let heard = await h.waitUntil { h.sut.viewState.provisionalTranscript == "聞こえる？" }
+            XCTAssertTrue(heard)
             await h.sut.shutdown()
         }
     }

@@ -279,15 +279,16 @@ puts "Generated #{PROJECT_PATH.relative_path_from(ROOT)} with xcodeproj #{Xcodep
 
 # Device-only experiments; ordinary unit tests never start the models.
 [
-  ["SupertonicIntegrationDeviceTests", "SUPER_INTEGRATION_TESTS"]
-].each do |identifier, environment_key|
+  ["SupertonicIntegrationDeviceTests", ["SUPER_INTEGRATION_TESTS"]],
+  ["AudioSessionDeviceTests", ["SUPER_INTEGRATION_TESTS", "CAROT_AUDIO_TEST"]]
+].each do |identifier, environment_keys|
   device_scheme = Xcodeproj::XCScheme.new
   device_scheme.configure_with_targets(app_target, test_target, launch_target: true)
   device_scheme.test_action.build_configuration = "Debug"
   device_scheme.test_action.should_use_launch_scheme_args_env = false
-  device_scheme.test_action.environment_variables = Xcodeproj::XCScheme::EnvironmentVariables.new([
-    { key: environment_key, value: "1" }
-  ])
+  device_scheme.test_action.environment_variables = Xcodeproj::XCScheme::EnvironmentVariables.new(
+    environment_keys.map { |key| { key: key, value: "1" } }
+  )
   selected_test = Xcodeproj::XCScheme::TestAction::TestableReference::Test.new
   selected_test.identifier = identifier
   device_scheme.test_action.testables.first.selected_tests = [selected_test]

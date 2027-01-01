@@ -50,7 +50,7 @@ actor AppleAudioSessionController: AudioSessionControlling {
             try session.setCategory(
                 .playAndRecord,
                 mode: .default,
-                options: [.defaultToSpeaker, .allowBluetoothHFP]
+                options: [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
             )
             try session.setActive(true, options: [])
             eventSource.publish(.outputVolumeChanged)
@@ -169,6 +169,18 @@ final class AudioSessionEventBroadcastHub: @unchecked Sendable {
     }
 }
 
+// AVFAudio constructs both contexts. Tests exercise the same notification keys with stand-ins.
+protocol AudioDeactivationContext {
+    var source: AVAudioSession.DeactivationSource { get }
+}
+
+protocol AudioResumptionContext {
+    var recommendation: AVAudioSession.ResumptionRecommendation { get }
+}
+
+extension AVAudioSession.DeactivationContext: AudioDeactivationContext {}
+extension AVAudioSession.ResumptionContext: AudioResumptionContext {}
+
 private final class AudioSessionNotificationObservation: @unchecked Sendable {
     private let notifications: NotificationCenter
     private let observerTokens: [NSObjectProtocol]
@@ -186,14 +198,23 @@ private final class AudioSessionNotificationObservation: @unchecked Sendable {
         }
         observerTokens = [
             notifications.addObserver(
-                forName: AVAudioSession.interruptionNotification,
+                forName: AVAudioSession.didBecomeInactiveNotification,
                 object: object,
                 queue: nil
             ) { [eventHub] notification in
-                guard let event = Self.interruptionEvent(from: notification) else {
-                    return
-                }
-                eventHub.publish(event)
+                // Our own deactivate() also posts this notification. Only a system interruption pauses the UI.
+                guard let context = notification.userInfo?[AVAudioSession.deactivationContextKey]
+                    as? any AudioDeactivationContext, context.source == .system else { return }
+                eventHub.publish(.interruptionBegan)
+            },
+            notifications.addObserver(
+                forName: AVAudioSession.resumptionRecommendationNotification,
+                object: object,
+                queue: nil
+            ) { [eventHub] notification in
+                guard let context = notification.userInfo?[AVAudioSession.resumptionContextKey]
+                    as? any AudioResumptionContext else { return }
+                eventHub.publish(.interruptionEnded(shouldResume: context.recommendation == .shouldResume))
             },
             notifications.addObserver(
                 forName: AVAudioSession.routeChangeNotification,
@@ -213,33 +234,6 @@ private final class AudioSessionNotificationObservation: @unchecked Sendable {
         }
     }
 
-    private static func interruptionEvent(
-        from notification: Notification
-    ) -> AudioSessionEvent? {
-        guard let type = unsignedInteger(
-            notification.userInfo?[AVAudioSessionInterruptionTypeKey]
-        ) else {
-            return nil
-        }
-
-        switch type {
-        case AVAudioSession.InterruptionType.began.rawValue:
-            return .interruptionBegan
-        case AVAudioSession.InterruptionType.ended.rawValue:
-            let optionsRawValue = unsignedInteger(
-                notification.userInfo?[AVAudioSessionInterruptionOptionKey]
-            ) ?? 0
-            let options = AVAudioSession.InterruptionOptions(
-                rawValue: optionsRawValue
-            )
-            return .interruptionEnded(
-                shouldResume: options.contains(.shouldResume)
-            )
-        default:
-            return nil
-        }
-    }
-
     private static func isPublishedRouteChange(
         _ notification: Notification
     ) -> Bool {
@@ -250,15 +244,16 @@ private final class AudioSessionNotificationObservation: @unchecked Sendable {
         }
 
         switch reason {
-        case AVAudioSession.RouteChangeReason.categoryChange.rawValue:
+        // With Bluetooth A2DP, our own activation and deactivation post a configuration change on the same output.
+        case AVAudioSession.RouteChangeReason.categoryChange.rawValue,
+             AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue:
             return false
         case AVAudioSession.RouteChangeReason.unknown.rawValue,
              AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue,
              AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue,
              AVAudioSession.RouteChangeReason.override.rawValue,
              AVAudioSession.RouteChangeReason.wakeFromSleep.rawValue,
-             AVAudioSession.RouteChangeReason.noSuitableRouteForCategory.rawValue,
-             AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue:
+             AVAudioSession.RouteChangeReason.noSuitableRouteForCategory.rawValue:
             return true
         default:
             return false

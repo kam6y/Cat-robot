@@ -7,7 +7,7 @@
 実機:
 
 - iOS 27.0 以上の iPhone。受入確認の基準端末は iPhone 16 Pro で、Claude 構成の実機確認は 2026-10-11 に Debug ビルドで実施しました（[検証記録](../validation/2026-10-11-claude-conversation-engine.md)）。
-- 返事に使う Hermes の HTTPS 接続先（https の root）と API キー。iPhone から到達でき、OS 標準の証明書の確認を通る接続先を使ってください。
+- 返事に使う Hermes の HTTPS 接続先（HTTPS のルートまたは `/p/<profile>` 付き）と API キー。iPhone から到達でき、OS 標準の証明書の確認を通る接続先を使ってください。
 - 日本語の音声認識アセットと、同梱する Supertonic 音声資産。
 - 音声入力にはマイク使用の許可。
 

@@ -37,6 +37,25 @@ final class SupertonicSentenceSpeakerTests: XCTestCase {
         do { for try await _ in stream {}; XCTFail("Expected failure") } catch {}
         XCTAssertEqual(player.playCount, 0)
     }
+    func testPlaybackStartFailuresAreReportedAsConversationErrors() async throws {
+        let failures: [(thrown: any Error, expected: ConversationServiceError)] = [
+            (NSError(domain: "com.apple.coreaudio.avfaudio", code: -10_868), .speechSynthesisFailed),
+            (CancellationError(), .cancelled),
+        ]
+        for failure in failures {
+            let speaker = SupertonicSentenceSpeaker(
+                player: FailingPCMPlayer(error: failure.thrown), prepare: {}, normalize: { $0 }, voice: { .f1 },
+                synthesize: { _, _ in SpeechPCM(samples: [1], sampleRate: 24_000) }
+            )
+            let stream = try await speaker.speak("なあに？")
+            do {
+                for try await _ in stream {}
+                XCTFail("Expected \(failure.expected)")
+            } catch {
+                XCTAssertEqual(error as? ConversationServiceError, failure.expected, "\(error)")
+            }
+        }
+    }
     func testInvalidPCMNeverReachesPlayer() async throws {
         let player = TestPCMPlayer()
         let speaker = SupertonicSentenceSpeaker(player: player, prepare: {}, normalize: { $0 }, voice: { .f1 }, synthesize: { _, _ in
@@ -275,6 +294,13 @@ final class TestPCMPlayer: PCMPlaying {
         playCount += 1
         return AsyncThrowingStream { $0.yield(.started); $0.yield(.finished); $0.finish() }
     }
+    func stop() async {}
+}
+
+private final class FailingPCMPlayer: PCMPlaying {
+    private let error: any Error
+    init(error: any Error) { self.error = error }
+    func play(_ pcm: SpeechPCM) async throws -> AsyncThrowingStream<SpeechEvent, Error> { throw error }
     func stop() async {}
 }
 
