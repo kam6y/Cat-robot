@@ -81,10 +81,11 @@ def main():
         with urllib.request.urlopen(url, timeout=180) as source, path.open('wb') as out:
             shutil.copyfileobj(source, out, 1024 * 1024)
     manifest = install_assets(args.output, names, download, args.revision, expected)
-    args.manifest.parent.mkdir(parents=True, exist_ok=True)
-    temp = args.manifest.with_suffix('.json.tmp')
-    temp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
-    temp.replace(args.manifest)
+    if expected is None:
+        args.manifest.parent.mkdir(parents=True, exist_ok=True)
+        temp = args.manifest.with_suffix('.json.tmp')
+        temp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
+        temp.replace(args.manifest)
     print('Verified model bytes:', sum(e['size'] for e in manifest['files']))
 
 if __name__ == '__main__': main()

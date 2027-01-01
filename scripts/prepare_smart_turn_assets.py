@@ -38,8 +38,8 @@ def prepare(root, manifest, download=False):
 def main():
     repo = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=repo / "CatRobot/LocalAssets/SmartTurn")
-    parser.add_argument("--manifest", type=Path, default=repo / "CatRobot/Resources/smart-turn-manifest.json")
+    parser.add_argument("--root", type=Path, default=repo / "CaRot/LocalAssets/SmartTurn")
+    parser.add_argument("--manifest", type=Path, default=repo / "CaRot/Resources/smart-turn-manifest.json")
     parser.add_argument("--download", action="store_true")
     args = parser.parse_args()
     print("Validated", prepare(args.root, args.manifest, args.download), "Smart Turn / Silero files")

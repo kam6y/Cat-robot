@@ -1,6 +1,6 @@
 # 画面整理の検証（2026-10-27）
 
-基準は居眠り機能を含む `9ee8dac`、作業ブランチは `feature/ui-reorganization`。利用者が承認した[設計](../superpowers/specs/2026-10-27-ui-reorganization-design.md)を、Claude と Codex のペアプログラミングで実装した。Claude が画面と描画・遷移試験を担当し、Codex が状態・起動処理の統合、ビルド、検証と文書を担当した。
+基準は居眠り機能を含む `9ee8dac`、作業ブランチは `feature/ui-reorganization`。利用者が承認した[設計](../specs/2026-10-27-ui-reorganization-design.md)を、Claude と Codex のペアプログラミングで実装した。Claude が画面と描画・遷移試験を担当し、Codex が状態・起動処理の統合、ビルド、検証と文書を担当した。
 
 ## 変更
 

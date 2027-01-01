@@ -1,8 +1,10 @@
 # CaRot 首ファームウェア（XIAO ESP32C3）
 
 iPhone アプリから BLE で首（ヨー・ピッチの 2 軸サーボ）を動かすファームウェアと、Mac 用の試験ツール。設計は
-[設計書](../docs/superpowers/specs/2026-10-23-xiao-firmware-ble-design.md)、実測は
+[設計書](../docs/specs/2026-10-23-xiao-firmware-ble-design.md)、実測は
 [検証記録](../docs/validation/2026-10-23-xiao-firmware.md) にある。
+
+**ロボットは 2 台あり、サーボの仕様が違う。書き込みや保存値の消去の前に、必ず[個体ごとのサーボ設定](../docs/hardware/robot-units.md)を確かめる。**
 
 ## 導入（Mac）
 
@@ -13,6 +15,8 @@ brew install uv           # 試験ツール（Python）の依存解決に使う
 
 platform は `espressif32@8.0.0`（公式、Arduino-ESP32 3.3.12）に固定している。初回ビルドでツールチェーンを自動で取得する。
 pioarduino への切り替えは不要だった（公式 v8.0.0 で XIAO のビルドが通った）。
+
+リポジトリのルートからは `make firmware-test` でホスト試験一式、`make firmware` で通常版のビルドを実行できる。どちらも書き込みは行わない。
 
 ## 4 つのコマンド
 
@@ -74,7 +78,7 @@ uv run tools/serial_cli.py --port /dev/cu.usbmodem101 HEX 0B 01
 
 試験版で未接続・未購読・押下中の場合は `ERR VOLUME_NOT_READY`、通常版でシリアルから操作すると
 `ERR BRINGUP_ONLY` を返す。音量命令は首の通信途絶タイマーを延長しない。
-実機での確認項目は[音量操作の設計](../docs/superpowers/specs/2026-12-30-carot-voice-volume-design.md)を参照。
+実機での確認項目は[音量操作の設計](../docs/specs/2026-12-30-carot-voice-volume-design.md)を参照。
 
 ## 試験ツール（Mac）
 

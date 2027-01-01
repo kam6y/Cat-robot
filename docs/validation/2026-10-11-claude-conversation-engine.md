@@ -59,8 +59,8 @@ xcodebuild test \
 
 **2026-10-11 に利用者が実機で実施し、全項目 OK**。Simulator ではなく iPhone 16 Pro の Debug ビルド（キーなし、App Attest 認証、Wi-Fi）で行った。試験用の設定（1 日の上限 10 回、モデル変更）は確認後に元へ戻した。以下の手順は自動検証時点の記述で、自動検証で通ったとは扱わない。キーの設定・実 API 呼び出し・ネットワーク状態の変更も行っていない。
 
-1. 利用者が開発用 API キーを用意し、[README の認証手順](../../README.md#claude-の認証)に従って Debug 実行の環境変数か Git 管理外のキーのファイルに設定する。キーをこの記録やログへ貼り付けない。
-2. [Simulator のビルド手順](../../README.md#simulatorでビルドテスト)で Debug アプリをビルドし、対象 Simulator にインストールして起動する。
+1. 利用者が開発用 API キーを用意し、[README の認証手順](https://github.com/kam6y/Cat-robot/blob/69c2a229ac10f410d3101de468e198ad2fa60944/README.md#claude-の認証)に従って Debug 実行の環境変数か Git 管理外のキーのファイルに設定する。キーをこの記録やログへ貼り付けない。
+2. [Simulator のビルド手順](../guides/development.md#simulatorでビルドテスト)で Debug アプリをビルドし、対象 Simulator にインストールして起動する。
 3. 下表を確認し、結果・日時・構成・失敗の種別だけを追記する。会話本文や鍵・トークンは記録しない。
 4. 日次上限などの試験用設定を元に戻す。共有環境へ置いた開発用キーは利用者が片付ける。
 

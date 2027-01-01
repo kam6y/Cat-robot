@@ -4,12 +4,9 @@
 require "fileutils"
 require "json"
 require "pathname"
-require "rubygems"
+# Use the pinned version even when CocoaPods has installed a newer one.
+gem "xcodeproj", "1.27.0"
 require "xcodeproj"
-
-REQUIRED_XCODEPROJ_VERSION = Gem::Version.new("1.27.0")
-actual_version = Gem::Version.new(Xcodeproj::VERSION)
-abort("Expected xcodeproj 1.27.0, found #{Xcodeproj::VERSION}") unless actual_version == REQUIRED_XCODEPROJ_VERSION
 
 ROOT = Pathname.new(__dir__).join("..").expand_path
 PROJECT_PATH = ROOT.join("CatRobot.xcodeproj")
@@ -64,7 +61,7 @@ project.build_configurations.each do |configuration|
   )
 end
 
-app_group = project.main_group.new_group("CatRobot", "CatRobot")
+app_group = project.main_group.new_group("CaRot", "CaRot")
 test_group = project.main_group.new_group("CatRobotTests", "CatRobotTests")
 resources_group = app_group.new_group("Resources", "Resources")
 resources_group.new_file("Info.plist")
@@ -76,7 +73,7 @@ app_target = project.new_target(:application, APP_NAME, :ios, DEPLOYMENT_TARGET,
 test_target = project.new_target(:unit_test_bundle, TEST_TARGET_NAME, :ios, DEPLOYMENT_TARGET, nil, :swift)
 widget_target = project.new_target(:app_extension, WIDGET_TARGET_NAME, :ios, DEPLOYMENT_TARGET, nil, :swift)
 
-app_target.add_file_references(swift_references(app_group, ROOT.join("CatRobot")))
+app_target.add_file_references(swift_references(app_group, ROOT.join("CaRot")))
 test_target.add_file_references(swift_references(test_group, ROOT.join("CatRobotTests")))
 app_target.add_resources([assets_reference, preview_assets_reference])
 test_target.add_dependency(app_target)
@@ -92,13 +89,13 @@ control_symbols = widget_group.new_file("ControlSymbols.xcassets")
 widget_target.add_file_references([widget_group.new_file("CaRotWidgets.swift")])
 shared_widget_sources = %w[
   App/OpenCaRotIntent.swift
-  Conversation/Face/FaceExpression.swift
-  Conversation/Face/MouthPose.swift
-  Conversation/UI/CatFaceAppearance.swift
-  Conversation/UI/CatFaceRenderer.swift
-  Conversation/UI/CatFaceShapes.swift
-  Conversation/UI/CatFaceView.swift
-  Conversation/UI/SleepingCatFace.swift
+  Features/Face/FaceExpression.swift
+  Features/Face/MouthPose.swift
+  Features/Face/CatFaceAppearance.swift
+  Features/Face/CatFaceRenderer.swift
+  Features/Face/CatFaceShapes.swift
+  Features/Face/CatFaceView.swift
+  Features/Face/SleepingCatFace.swift
 ].map do |path|
   app_target.source_build_phase.files_references.find { |reference| reference.path == path } or
     abort("missing shared widget source: #{path}")
@@ -130,10 +127,10 @@ app_target.add_resources([asset])
 license = app_group.new_file("Vendor/Supertonic/LICENSE")
 app_target.add_resources([license])
 validation = app_target.new_shell_script_build_phase("Validate Supertonic assets")
-validation.shell_script = 'PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SRCROOT/scripts/validate_supertonic_assets.py" --root "$SRCROOT/CatRobot/LocalAssets/Supertonic" --manifest "$SRCROOT/CatRobot/Resources/supertonic-manifest.json"'
-validation.input_paths = ["$(SRCROOT)/scripts/validate_supertonic_assets.py", "$(SRCROOT)/scripts/prepare_supertonic_assets.py", "$(SRCROOT)/CatRobot/Resources/supertonic-manifest.json", "$(SRCROOT)/CatRobot/LocalAssets/Supertonic"]
-JSON.parse(ROOT.join("CatRobot/Resources/supertonic-manifest.json").read).fetch("files").each do |entry|
-  validation.input_paths << "$(SRCROOT)/CatRobot/LocalAssets/Supertonic/#{entry.fetch('path')}"
+validation.shell_script = 'PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SRCROOT/scripts/validate_supertonic_assets.py" --root "$SRCROOT/CaRot/LocalAssets/Supertonic" --manifest "$SRCROOT/CaRot/Resources/supertonic-manifest.json"'
+validation.input_paths = ["$(SRCROOT)/scripts/validate_supertonic_assets.py", "$(SRCROOT)/scripts/prepare_supertonic_assets.py", "$(SRCROOT)/CaRot/Resources/supertonic-manifest.json", "$(SRCROOT)/CaRot/LocalAssets/Supertonic"]
+JSON.parse(ROOT.join("CaRot/Resources/supertonic-manifest.json").read).fetch("files").each do |entry|
+  validation.input_paths << "$(SRCROOT)/CaRot/LocalAssets/Supertonic/#{entry.fetch('path')}"
 end
 validation.always_out_of_date = "1"
 app_target.build_phases.delete(validation)
@@ -145,9 +142,9 @@ endpoint_assets.last_known_file_type = "folder"
 app_target.add_resources([endpoint_assets])
 endpoint_validation = app_target.new_shell_script_build_phase("Validate Smart Turn assets")
 endpoint_validation.shell_script = 'PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SRCROOT/scripts/prepare_smart_turn_assets.py"'
-endpoint_validation.input_paths = ["$(SRCROOT)/scripts/prepare_smart_turn_assets.py", "$(SRCROOT)/CatRobot/Resources/smart-turn-manifest.json"]
-JSON.parse(ROOT.join("CatRobot/Resources/smart-turn-manifest.json").read).fetch("files").each do |entry|
-  endpoint_validation.input_paths << "$(SRCROOT)/CatRobot/LocalAssets/SmartTurn/#{entry.fetch('path')}"
+endpoint_validation.input_paths = ["$(SRCROOT)/scripts/prepare_smart_turn_assets.py", "$(SRCROOT)/CaRot/Resources/smart-turn-manifest.json"]
+JSON.parse(ROOT.join("CaRot/Resources/smart-turn-manifest.json").read).fetch("files").each do |entry|
+  endpoint_validation.input_paths << "$(SRCROOT)/CaRot/LocalAssets/SmartTurn/#{entry.fetch('path')}"
 end
 endpoint_validation.always_out_of_date = "1"
 app_target.build_phases.delete(endpoint_validation)
@@ -162,8 +159,8 @@ pronunciation_notices = app_group.new_file("Vendor/JPreprocess")
 pronunciation_notices.last_known_file_type = "folder"
 app_target.add_resources([pronunciation_dictionary, pronunciation_notices])
 pronunciation_validation = app_target.new_shell_script_build_phase("Validate jpreprocess assets")
-pronunciation_validation.shell_script = 'PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SRCROOT/scripts/validate_jpreprocess_assets.py" --root "$SRCROOT/CatRobot/LocalAssets/JPreprocess" --manifest "$SRCROOT/CatRobot/Resources/jpreprocess-manifest.json"'
-pronunciation_validation.input_paths = ["$(SRCROOT)/scripts/validate_jpreprocess_assets.py", "$(SRCROOT)/CatRobot/Resources/jpreprocess-manifest.json", "$(SRCROOT)/CatRobot/LocalAssets/JPreprocess"]
+pronunciation_validation.shell_script = 'PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 "$SRCROOT/scripts/validate_jpreprocess_assets.py" --root "$SRCROOT/CaRot/LocalAssets/JPreprocess" --manifest "$SRCROOT/CaRot/Resources/jpreprocess-manifest.json"'
+pronunciation_validation.input_paths = ["$(SRCROOT)/scripts/validate_jpreprocess_assets.py", "$(SRCROOT)/CaRot/Resources/jpreprocess-manifest.json", "$(SRCROOT)/CaRot/LocalAssets/JPreprocess"]
 pronunciation_validation.always_out_of_date = "1"
 app_target.build_phases.delete(pronunciation_validation)
 app_target.build_phases.insert(0, pronunciation_validation)
@@ -219,13 +216,13 @@ app_target.build_configurations.each do |configuration|
     "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME" => "AccentColor",
     "CURRENT_PROJECT_VERSION" => BUILD_NUMBER,
     "CATROBOT_SOURCE_REVISION" => "unversioned",
-    "DEVELOPMENT_ASSET_PATHS" => '"CatRobot/Preview Content"',
+    "DEVELOPMENT_ASSET_PATHS" => '"CaRot/Preview Content"',
     "ENABLE_PREVIEWS" => "YES",
     # 「Remove codeless onnxruntime framework」が成果物を検査・削除できるよう、アプリターゲットだけ切る。
     # プロジェクト既定とテストターゲットは YES のまま。
     "ENABLE_USER_SCRIPT_SANDBOXING" => "NO",
     "GENERATE_INFOPLIST_FILE" => "NO",
-    "INFOPLIST_FILE" => "CatRobot/Resources/Info.plist",
+    "INFOPLIST_FILE" => "CaRot/Resources/Info.plist",
     "LD_RUNPATH_SEARCH_PATHS" => "$(inherited) @executable_path/Frameworks",
     "MARKETING_VERSION" => "1.0",
     "PRODUCT_BUNDLE_IDENTIFIER" => "com.kamby.CatRobot",

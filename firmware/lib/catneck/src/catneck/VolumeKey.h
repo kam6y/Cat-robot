@@ -1,4 +1,4 @@
-// iPhone の音量キーを 1 回押して離す（docs/superpowers/specs/2026-12-30-carot-voice-volume-design.md）。
+// iPhone の音量キーを 1 回押して離す（docs/specs/2026-12-30-carot-voice-volume-design.md）。
 // 首の状態には触れない。呼び出しは loop() からだけ行う。
 #pragma once
 

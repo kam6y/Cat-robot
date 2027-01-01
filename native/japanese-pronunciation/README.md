@@ -51,7 +51,7 @@ JPREPROCESS_DICT=/absolute/path/to/naist-jdic CARGO_TARGET_DIR=.build/jpreproces
 ```
 
 Tests require the real, hash-checked dictionary; missing assets are not skipped.
-Asset preparation and XCFramework packaging are described in the project README.
+Asset preparation and XCFramework packaging are described in the [voice asset guide](../../docs/guides/voice-assets.md).
 Generated libraries, toolchains and dictionaries must remain outside tracked source.
 
 The C interface is in `include/CJPPronunciation.h`. One actor/thread owns a handle

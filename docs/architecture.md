@@ -1,6 +1,6 @@
 # アーキテクチャ
 
-この文書は、アプリの構成と、コンポーネントの間の約束事をまとめたものです。2026-10-28 の文単位再生への一本化と ViewModel の責務整理に加え、2026-11-07 の[挙動を変えない整理](superpowers/specs/2026-11-07-behavior-preserving-refactor-design.md)、2026-11-09 の[端末内モデルの削除と Haiku への一本化](superpowers/specs/2026-11-09-haiku-only-design.md)、2026-11-10 の返事の Hermes への移行（[検証記録](validation/2026-11-10-hermes-conversation.md)）、2026-11-26 の宛先判定の端末内への一本化（呼びかけの言葉と顔の向き。AI による判定と聞き返しは撤去）を反映しています。手順は [README](../README.md)、仕様の一覧は [文書の索引](README.md) を見てください。
+この文書は、アプリの構成と、コンポーネントの間の約束事をまとめたものです。2026-10-28 の文単位再生への一本化と ViewModel の責務整理に加え、2026-11-07 の[挙動を変えない整理](archive/specs/2026-11-07-behavior-preserving-refactor-design.md)、2026-11-09 の[端末内モデルの削除](specs/2026-11-09-haiku-only-design.md)（現在も失敗時の案内文と順序を使用）、2026-11-10 の返事の Hermes への移行（[検証記録](validation/2026-11-10-hermes-conversation.md)）、2026-11-26 の宛先判定の端末内への一本化（呼びかけの言葉と顔の向き。AI による判定と聞き返しは撤去）を反映しています。手順は[ガイド](README.md#ガイドguides)、仕様の一覧は [文書の索引](README.md) を見てください。
 
 ```
 iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
@@ -143,7 +143,7 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 
 | 対象 | 入口 |
 |---|---|
-| iOS の単体・統合テスト | README「Simulatorでビルド・テスト」（`xcodebuild … -scheme CatRobot test`）。Hermes の応答にはテスト用 transport を使う |
+| iOS の単体・統合テスト | [Simulatorでビルド・テスト](guides/development.md#simulatorでビルドテスト)（`make test`）。Hermes の応答にはテスト用 transport を使う |
 | Hermes の会話 | `HermesConversationServiceTests`、`HermesSubmissionUncertaintyTests`、`HermesConversationBoundaryTests`、`HermesConnectionSettingsTests`、`HermesModelSelectionTests`、`HermesAuthorizationRecheckTests`、`HermesConversationExitTests`、`ConversationHistoryModelTests`、`HermesConversationLiveSupportTests`（受入試験の fault fixture） |
 | 会話の状態機械 | `ConversationViewModelTests`、`ConversationRecoveryTests`、`ConversationAutoResumeTests`、`ConversationNewSessionTests`、`ConversationMemoryIntegrationTests`、`ConversationIdleIntegrationTests`、`FailureGuidanceTests`（失敗の定型文と後始末） |
 | 再生と計測 | `SentenceReplyPlaybackTests`、`ReplyPlaybackCoordinatorTests`、`ReplyPlaybackIntegrationTests`、`ConversationLatencyTests`、`ReplyTraceTests`、`VoiceTurnLatencyRecorderTests` |
@@ -151,8 +151,8 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 | Hermes の端末操作 | `HermesDeviceActionsTests`、`HermesDeviceTurnTests`、`DeviceNeckActionTests`、`DeviceExpressionActionTests`、`DeviceLookActionTests` |
 | 首と追尾 | `MotionCoordinatorTests`、`FaceTrackingMotionTests`、`RobotLinkTests`、`RobotLifecycleIntegrationTests`、`RobotProtocolTests` |
 | 実機専用（通常のテストではスキップ） | `scripts/run_hermes_conversation_live_test.py`（Debug 専用。Hermes の隔離 profile と Mac の LAN relay、偽の radio とカメラ。手順は `scripts/hermes-conversation-live-test.md`）、`SupertonicIntegrationDeviceTests` scheme と `scripts/run_supertonic_integration_device_test.sh`、`scripts/run_robot_motion_device_test.sh`（7 動作×3 強度。首が見える状態で実行する） |
-| プロジェクト生成の契約 | `ruby scripts/generate_project.rb && ruby scripts/test_generate_project.rb`（pbxproj と共有 scheme は直接編集しない） |
+| プロジェクト生成の契約 | `make project-check`（pbxproj と共有 scheme は直接編集しない） |
 | 顔の描画計測 | `scripts/render_face.sh check` と `scripts/render_face.sh measure`。新しい round は顔が 9 から、寝顔が 3 から |
-| Python のスクリプト | `scripts/test_*.py`（音声資産の準備・検証、実機結果の集計） |
-| ファームウェア | `cd firmware && pio test -e native`（ホストでの単体テスト、実機は不要） |
-| 顔サイズ調整ツール | `tools/face-size-tuner`（README を参照） |
+| Python のスクリプト | `make check`（文書のリンク、音声資産の準備・検証、実機結果の集計） |
+| ファームウェア | `make firmware-test`（ホストの試験と通信ツールのテスト）、`make firmware`（ビルドのみ） |
+| 顔サイズ調整ツール | `tools/face-size-tuner`（[使い方](../tools/face-size-tuner/README.md)） |

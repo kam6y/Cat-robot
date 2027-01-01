@@ -2,10 +2,10 @@
 # frozen_string_literal: true
 require "fileutils"
 require "pathname"
-require "rubygems"
+# Use the pinned version even when CocoaPods has installed a newer one.
+gem "xcodeproj", "1.27.0"
 require "xcodeproj"
 
-abort("Expected xcodeproj 1.27.0") unless Xcodeproj::VERSION == "1.27.0"
 root = Pathname.new(__dir__).join("..").expand_path
 tool = root.join("tools/face-size-tuner")
 path = tool.join("FaceSizeTuner.xcodeproj")
@@ -16,11 +16,11 @@ project.root_object.known_regions = %w[ja en Base]
 app = project.new_target(:application, "FaceSizeTuner", :ios, "27.0", nil, :swift)
 tests = project.new_target(:unit_test_bundle, "FaceSizeTunerTests", :ios, "27.0", nil, :swift)
 sources = project.main_group.new_group("Sources", "Sources")
-shared = project.main_group.new_group("Shared Face", "../../CatRobot/Conversation/UI")
+shared = project.main_group.new_group("Shared Face", "../../CaRot/Features/Face")
 app.add_file_references(Dir[tool.join("Sources/*.swift")].sort.map { |file| sources.new_file(File.basename(file)) })
 app.add_file_references(%w[CatFaceView.swift CatFaceAppearance.swift CatFaceShapes.swift CatFaceRenderer.swift].map { |file| shared.new_file(file) })
 app.add_file_references([project.main_group.new_file("../../scripts/face-render/Stubs.swift")])
-app.add_resources([project.main_group.new_file("../../CatRobot/Resources/Assets.xcassets")])
+app.add_resources([project.main_group.new_file("../../CaRot/Resources/Assets.xcassets")])
 project.main_group.new_file("Resources/Info.plist")
 test_group = project.main_group.new_group("Tests", "Tests")
 tests.add_file_references(Dir[tool.join("Tests/*.swift")].sort.map { |file| test_group.new_file(File.basename(file)) })

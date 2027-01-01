@@ -1,6 +1,6 @@
 # CaRot の音量操作の検証　2026-12-31
 
-[仕様](../superpowers/specs/2026-12-30-carot-voice-volume-design.md)・[実装計画](../superpowers/plans/2026-12-31-carot-voice-volume.md)に沿い、ローカルの `main`（Hermes の応答高速化を含む `8f1d4fc`）を基点に検証した。音量は iPhone の `AVAudioSession.outputVolume` の値。音圧や着信音の測定値ではない。
+[仕様](../specs/2026-12-30-carot-voice-volume-design.md)・[実装計画](../archive/plans/2026-12-31-carot-voice-volume.md)に沿い、ローカルの `main`（Hermes の応答高速化を含む `8f1d4fc`）を基点に検証した。音量は iPhone の `AVAudioSession.outputVolume` の値。音圧や着信音の測定値ではない。
 
 ## 実機と再登録
 

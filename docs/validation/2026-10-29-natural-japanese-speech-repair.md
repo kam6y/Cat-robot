@@ -1,6 +1,6 @@
 # 2026-10-29 日本語の自然さを保つ読み上げ修復
 
-利用者の指示でmain上に修正。実装・全体試験・実機の版は `f2367d5a2487dfa5fded96d0385d3d7a18fa1bc2`、基点は `7733e20`。[修正設計](../superpowers/specs/2026-10-29-natural-japanese-speech-repair-design.md)、[計画](../superpowers/plans/2026-10-29-natural-japanese-speech-repair.md)。高速化ブランチは取り込んでいない。
+利用者の指示でmain上に修正。実装・全体試験・実機の版は `f2367d5a2487dfa5fded96d0385d3d7a18fa1bc2`、基点は `7733e20`。[修正設計](../specs/2026-10-29-natural-japanese-speech-repair-design.md)、[計画](../archive/plans/2026-10-29-natural-japanese-speech-repair.md)。高速化ブランチは取り込んでいない。
 
 ## 原因と採用した修正
 

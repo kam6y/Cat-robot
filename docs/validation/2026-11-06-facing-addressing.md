@@ -2,7 +2,7 @@
 
 ## 仕様と実装
 
-利用者は「顔がこちらを向いていれば十分」「今の30秒ルールを残す」と回答。main `04c3de85` から作成した `codex/issue-22-gaze-addressing` で実装した。[設計](../superpowers/specs/2026-11-06-facing-addressing-design.md)・[計画](../superpowers/plans/2026-11-06-facing-addressing.md)。
+利用者は「顔がこちらを向いていれば十分」「今の30秒ルールを残す」と回答。main `04c3de85` から作成した `codex/issue-22-gaze-addressing` で実装した。[設計](../specs/2026-11-06-facing-addressing-design.md)・[計画](../archive/plans/2026-11-06-facing-addressing.md)。
 
 名前による省略と固定の「なあに？」を廃止し、通常分類・返答生成へ発話全文を渡す。聞き取り中の `ConversationCamera` が最新の顔メタデータを保持し、ハード接続／首の追尾設定とは独立して判定する。別の `events()` 購読を追加せず、追尾と look は同じ物理カメラを共有する。
 
