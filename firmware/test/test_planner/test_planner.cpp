@@ -118,14 +118,19 @@ void test_bounds_hold_every_tick() {
 }
 
 void test_no_overshoot_and_arrival() {
+    // Fused and separate operations can round the last in-flight sample to opposite sides of zero.
+    constexpr float kRoundoffDegrees = 1e-12f;
     Planner planner;
     planner.reset(30.0f);
     planner.setMaxVel(100.0f);
     planner.setTarget(0.0f);
     for (int i = 0; i < 50; ++i) {
-        TEST_ASSERT_TRUE(planner.step().pos >= 0.0f);
+        TEST_ASSERT_TRUE(planner.step().pos >= -kRoundoffDegrees);
     }
     TEST_ASSERT_TRUE(planner.atTarget());
+    TEST_ASSERT_TRUE(planner.state().pos == 0.0f);
+    TEST_ASSERT_TRUE(planner.state().vel == 0.0f);
+    TEST_ASSERT_TRUE(planner.state().acc == 0.0f);
 }
 
 void test_landing_is_exact_rest() {
