@@ -499,7 +499,7 @@ private final class AudioCaptureHarness {
     private func consume(_ buffer: AVAudioPCMBuffer, timestamp: TimeInterval? = nil) {
         submitted += 1
         clock.set(clock.value + Double(buffer.frameLength) / format.sampleRate)
-        capture.consume(buffer, at: timestamp ?? clock.value)
+        capture.consume(AVReadOnlyAudioPCMBuffer(copying: buffer), at: timestamp ?? clock.value)
     }
 
     func feed(_ value: Float, frames: Int) async {

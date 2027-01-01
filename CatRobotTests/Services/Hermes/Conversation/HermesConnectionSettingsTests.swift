@@ -58,7 +58,7 @@ final class HermesConnectionSettingsTests: XCTestCase {
         draft.apiKey = "unsaved-key"
         draft.endpointText = robot
         XCTAssertEqual(draft.apiKey, "")
-        try await f.settings.save(draft: draft)
+        try await f.settings.beginSave(draft: draft).value
         let missing = await f.settings.connection()
         XCTAssertNil(missing)
         XCTAssertNil(f.settings.models.current.effort)
@@ -162,6 +162,44 @@ final class HermesConnectionSettingsTests: XCTestCase {
         XCTAssertEqual(current, connection("https://a.example", "key-a"))
     }
 
+    func testConnectionWaitsForPendingProfileSaveAndKeepsOldConnectionOnFailure() async throws {
+        for fails in [false, true] {
+            let f = makeFixture()
+            defer { f.tearDown() }
+            let root = "https://a.example"
+            let profile = root + "/p/catrobot"
+            let keys = f.keys
+            let delayed = DelayedProfileStore(fails: fails)
+            let settings = HermesConnectionSettings(defaults: f.defaults, credentials: { origin in
+                if origin == profile { return delayed }
+                return keys.store(for: origin)
+            })
+            try await settings.save(endpointText: root, apiKey: "old")
+            var draft = HermesConnectionSettings.Draft(endpointText: profile)
+            draft.apiKey = "new"
+            let save = settings.beginSave(draft: draft)
+            await delayed.gate.waitUntilEntered()
+            var returned = false
+            let read = Task {
+                let result = await settings.connection()
+                returned = true
+                return result
+            }
+            let early = await pollUntil(timeout: .milliseconds(50)) { returned }
+            XCTAssertFalse(early)
+            await delayed.gate.open()
+            do {
+                try await save.value
+                XCTAssertFalse(fails)
+            } catch {
+                XCTAssertTrue(fails)
+                XCTAssertEqual(error as? HermesCredentialStoreError, .invalidData)
+            }
+            let current = await read.value
+            XCTAssertEqual(current, fails ? connection(root, "old") : connection(profile, "new"))
+        }
+    }
+
     func testASavedEndpointAndItsKeyAreReadAtTheTurnAfterLaunch() async throws {
         let keys = HermesKeyStoresFake()
         try await keys.store(for: "https://a.example").save(HermesCredential(apiKey: "key-a"))
@@ -187,12 +225,12 @@ final class HermesConnectionSettingsTests: XCTestCase {
         let initialRevision = draft.revision
         draft.endpointText = " HTTPS://A.EXAMPLE:443/ "
         XCTAssertEqual(draft.revision, initialRevision)
-        try await f.settings.save(draft: draft)
+        try await f.settings.beginSave(draft: draft).value
         let a = await f.settings.connection()
         XCTAssertEqual(a, connection("https://a.example", "synthetic-a"))
 
         draft.endpointText = "https://b.example"
-        try await f.settings.save(draft: draft)
+        try await f.settings.beginSave(draft: draft).value
         let bWithoutKey = await f.settings.connection()
         let savedB = await f.keys.savedKey(for: "https://b.example")
         XCTAssertNil(bWithoutKey)
@@ -202,18 +240,18 @@ final class HermesConnectionSettingsTests: XCTestCase {
         draft.endpointText = "https://"
         draft.apiKey = "synthetic-invalid"
         do {
-            try await f.settings.save(draft: draft)
+            try await f.settings.beginSave(draft: draft).value
             XCTFail("invalid drafts must fail before opening a store")
         } catch {
             XCTAssertEqual(error as? HermesConnectionSettings.SaveError, .invalidEndpoint)
         }
         draft.endpointText = "https://b.example"
-        try await f.settings.save(draft: draft)
+        try await f.settings.beginSave(draft: draft).value
         let bAfterInvalidation = await f.settings.connection()
         XCTAssertNil(bAfterInvalidation)
 
         draft.apiKey = "synthetic-new-b"
-        try await f.settings.save(draft: draft)
+        try await f.settings.beginSave(draft: draft).value
         let b = await f.settings.connection()
         let savedA = await f.keys.savedKey(for: "https://a.example")
         XCTAssertEqual(b, connection("https://b.example", "synthetic-new-b"))
@@ -320,4 +358,19 @@ actor FailingHermesCredentialStore: HermesCredentialStore {
     func load() throws -> HermesCredential? { nil }
     func save(_ credential: HermesCredential) throws { throw HermesCredentialStoreError.system(errSecInteractionNotAllowed) }
     func delete() throws {}
+}
+
+actor DelayedProfileStore: HermesCredentialStore {
+    let gate = ConversationTestGate()
+    private let fails: Bool
+    private var key: HermesCredential?
+
+    init(fails: Bool = false) { self.fails = fails }
+    func load() -> HermesCredential? { key }
+    func save(_ credential: HermesCredential) async throws {
+        await gate.wait()
+        if fails { throw HermesCredentialStoreError.invalidData }
+        key = credential
+    }
+    func delete() { key = nil }
 }

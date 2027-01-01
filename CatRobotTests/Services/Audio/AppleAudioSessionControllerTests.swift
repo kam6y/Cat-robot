@@ -6,6 +6,21 @@ import XCTest
 
 @MainActor
 final class AppleAudioSessionControllerTests: XCTestCase {
+    func testConfigurationObserverOnlyFollowsItsOwnEngineUntilReleased() {
+        let engine = AVAudioEngine()
+        let signal = DispatchSemaphore(value: 0)
+        var observer: AudioEngineConfigurationObserver? = AudioEngineConfigurationObserver(engine: engine) { signal.signal() }
+        withExtendedLifetime(observer) {
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: AVAudioEngine())
+            XCTAssertEqual(signal.wait(timeout: .now()), .timedOut)
+            NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+            XCTAssertEqual(signal.wait(timeout: .now()), .success)
+        }
+        observer = nil
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+        XCTAssertEqual(signal.wait(timeout: .now()), .timedOut)
+    }
+
     func testVolumeObservationPublishesChangesWithoutDeactivatingAudio() async throws {
         let session = FakeAudioSession()
         let controller = AppleAudioSessionController(session: session, notifications: NotificationCenter())

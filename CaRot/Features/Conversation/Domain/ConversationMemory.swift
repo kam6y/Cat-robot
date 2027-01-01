@@ -17,6 +17,8 @@ enum ConversationMemoryState: Equatable, Sendable {
 }
 
 protocol ConversationMemoryManaging: Sendable {
+    /// 設定を閉じたとき、接続先が変わっていれば新しい会話を選ぶ。
+    func selectChangedConnection() async -> Bool
     func prepareMemory() async throws
     func memoryState() async -> ConversationMemoryState
     func memoryUpdates() async -> AsyncStream<ConversationMemoryState>

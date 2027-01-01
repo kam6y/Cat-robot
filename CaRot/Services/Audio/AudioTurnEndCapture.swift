@@ -63,7 +63,7 @@ final class AudioTurnEndCapture: @unchecked Sendable {
     }
 
     /// tap から呼ぶ。バッファをコピーして queue に入れるだけで、変換や推論はしない。
-    func consume(_ buffer: AVAudioPCMBuffer, at timestamp: TimeInterval) {
+    func consume(_ buffer: AVReadOnlyAudioPCMBuffer, at timestamp: TimeInterval) {
         guard progress.admit(timestamp: timestamp) else {
             fail(AudioTurnModelError.invalidInput)
             return

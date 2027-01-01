@@ -46,6 +46,7 @@ final class HermesConnectionSettings {
     /// 保存済みの接続先の origin にキーがあるか（値は持たない。表示用で、会話はこれを見ない）。
     private(set) var hasSavedKey = false
     @ObservationIgnored private var keyStatusRevision = UUID()
+    @ObservationIgnored private var pendingSave: Task<Void, Error>?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let credentials: @Sendable (String) -> any HermesCredentialStore
     /// 保存済みの接続先で選んだモデルと effort、その候補。
@@ -99,8 +100,15 @@ final class HermesConnectionSettings {
         return HermesCredential(apiKey: key)
     }
 
-    func save(draft: Draft) async throws {
-        try await save(endpointText: draft.endpointText, apiKey: draft.apiKey)
+    /// 「保存」の操作中に登録し、直後に設定を閉じても接続先の読み取りが追い越さないようにする。
+    func beginSave(draft: Draft) -> Task<Void, Error> {
+        let previous = pendingSave
+        let write = Task {
+            _ = await previous?.result
+            try await save(endpointText: draft.endpointText, apiKey: draft.apiKey)
+        }
+        pendingSave = write
+        return write
     }
 
     /// 接続先とキーを確かめ、入力されたキーをその origin に保存してから接続先を保存する。
@@ -161,6 +169,11 @@ final class HermesConnectionSettings {
 
     /// そのターンの接続。接続先と、その origin に保存されたキーがそろっていなければ nil（未設定）。
     func connection() async -> HermesConnection? {
+        // 失敗した場合も書込みの完了を待ち、保存済みの接続先とキーを使う。
+        while let write = pendingSave {
+            _ = await write.result
+            if pendingSave == write { pendingSave = nil }
+        }
         guard let endpoint else { return nil }
         guard let credential = try? await credentials(HermesConnection.origin(of: endpoint)).load() else { return nil }
         return HermesConnection(endpoint: endpoint, credential: credential)

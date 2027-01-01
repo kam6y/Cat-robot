@@ -14,6 +14,7 @@ protocol SpeechCaptureDriving: Sendable {
 
 actor LiveSpeechCaptureDriver: SpeechCaptureDriving {
     private let audioEngine = AVAudioEngine()
+    private var engineObserver: AudioEngineConfigurationObserver?
     private let audioTurnService: SmartTurnService?
     private var audioTurnCapture: AudioTurnEndCapture?
 
@@ -126,8 +127,9 @@ actor LiveSpeechCaptureDriver: SpeechCaptureDriving {
 
         let audioTurnCapture = self.audioTurnCapture
         try inputNode.installCaptureTap(format: sourceFormat) { buffer, time in
+            // Register new audio before either consumer copies it, while the previous pause is still being scored.
             audioTurnCapture?.consume(buffer, at: ProcessInfo.processInfo.systemUptime)
-            tapBridge.consume(buffer, at: time)
+            tapBridge.consume(AVAudioPCMBuffer(copying: buffer), at: time)
         }
         tapInstalled = true
 
@@ -156,12 +158,21 @@ actor LiveSpeechCaptureDriver: SpeechCaptureDriving {
             }
         }
 
+        engineObserver = AudioEngineConfigurationObserver(engine: audioEngine) { [weak self] in
+            Task { await self?.checkCaptureEngine() }
+        }
         audioEngine.prepare()
         do {
             try audioEngine.start()
         } catch {
             throw ConversationServiceError.speechCaptureFailed
         }
+    }
+
+    private func checkCaptureEngine() {
+        guard runPhase.acceptsFailures, engineObserver != nil, !audioEngine.isRunning else { return }
+        engineObserver = nil
+        backgroundFailed(.speechCaptureFailed)
     }
 
     func stop() async throws {
@@ -223,6 +234,7 @@ actor LiveSpeechCaptureDriver: SpeechCaptureDriving {
     }
 
     private func removeTapIfNeeded() {
+        engineObserver = nil
         guard tapInstalled else { return }
         inputNode?.removeTap(onBus: 0)
         tapInstalled = false
@@ -246,16 +258,12 @@ actor LiveSpeechCaptureDriver: SpeechCaptureDriving {
 }
 
 extension AVAudioNode {
-    /// Passes on a copy of each read-only tap buffer that stays valid after the callback returns.
-    /// `AudioTurnEndCapture` copies it again because its worker reads it while speech conversion may still hold this one.
     func installCaptureTap(
         format: AVAudioFormat,
-        consume: @escaping @Sendable (AVAudioPCMBuffer, AVAudioTime) -> Void
+        consume: @escaping @Sendable (AVReadOnlyAudioPCMBuffer, AVAudioTime) -> Void
     ) throws(ConversationServiceError) {
         do {
-            try installAudioTap(onBus: 0, bufferSize: 1_024, format: format) { buffer, time in
-                consume(AVAudioPCMBuffer(copying: buffer), time)
-            }
+            try installAudioTap(onBus: 0, bufferSize: 1_024, format: format, tapProvider: consume)
         } catch {
             throw .speechCaptureFailed
         }

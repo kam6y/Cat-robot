@@ -27,6 +27,36 @@ final class PCMPlayerTests: XCTestCase {
         XCTAssertEqual(received, [.started, .cancelled])
     }
 
+    func testStoppedEngineFailsPlaybackAndCanPlayTheNextSentence() async throws {
+        let engine = try OfflineEngine.make()
+        let player = PCMPlayer(engine: engine)
+        let events = try player.play(makePCM())
+        let deadline = Task {
+            try await Task.sleep(for: .seconds(2))
+            await player.stop()
+        }
+        defer { deadline.cancel() }
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+        try engine.render(frames: 4_800)
+        var received: [SpeechEvent] = []
+        do {
+            for try await event in events {
+                received.append(event)
+                if event == .started {
+                    engine.stop()
+                    NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: engine)
+                }
+            }
+            XCTFail("A stopped engine must not finish the sentence successfully")
+        } catch {
+            XCTAssertEqual(error as? ConversationServiceError, .speechSynthesisFailed)
+        }
+        deadline.cancel()
+        XCTAssertEqual(received, [.started])
+        let next = try await playThenStop(player, on: engine)
+        XCTAssertEqual(next, [.started, .cancelled])
+    }
+
     func testCancelledTaskCannotStartPlaybackAndNextSentenceCanPlay() async throws {
         let engine = try OfflineEngine.make()
         let player = PCMPlayer(engine: engine)
@@ -98,7 +128,18 @@ final class PCMPlayerTests: XCTestCase {
         renderDelay: Duration = .zero
     ) async throws -> [SpeechEvent] {
         let events = try player.play(makePCM())
-        try await Task.sleep(for: renderDelay)
+        var received: [SpeechEvent] = []
+        let reader = Task { @MainActor in
+            for try await event in events {
+                received.append(event)
+                if event == .started { await player.stop() }
+            }
+        }
+        defer { reader.cancel() }
+        if renderDelay != .zero {
+            try await Task.sleep(for: renderDelay)
+            XCTAssertTrue(received.isEmpty, "Playback reported an event before the first render")
+        }
         try engine.render(frames: 4_800)
         // Without a start event the stream would never end, so stop it and let the caller's check fail.
         let deadline = Task {
@@ -106,11 +147,7 @@ final class PCMPlayerTests: XCTestCase {
             await player.stop()
         }
         defer { deadline.cancel() }
-        var received: [SpeechEvent] = []
-        for try await event in events {
-            received.append(event)
-            if event == .started { await player.stop() }
-        }
+        try await reader.value
         return received
     }
 

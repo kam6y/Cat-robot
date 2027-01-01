@@ -171,18 +171,18 @@ struct HermesConnectionSettingsPane: View {
         guard !isWorking else { return }
         let submitted = draft
         isWorking = true
+        let write = settings.beginSave(draft: submitted)
         Task {
             defer { isWorking = false }
-            guard draft.revision == submitted.revision else { return }
             do {
-                try await settings.save(draft: submitted)
+                try await write.value
                 guard draft.revision == submitted.revision, let saved = settings.endpoint,
                       saved == submitted.endpoint else { return }
                 draft.apiKey = ""
                 draft.endpointText = saved.absoluteString
                 status = (draft.revision, "保存しました。")
             } catch HermesConnectionSettings.SaveError.invalidEndpoint {
-                status = (submitted.revision, "HTTPS の URL を入力してください。末尾には /p/ とエージェント名だけを付けられます。")
+                status = (submitted.revision, "HTTPS の URL を入力してください。末尾に /p/catrobot のように名前を付けられます。名前は半角の英小文字か数字で始め、2文字目からは - と _ も使えます（最大64文字）。")
             } catch HermesConnectionSettings.SaveError.invalidKey {
                 status = (submitted.revision, "API キーに使えない文字があります。空白や改行を含めずに入力してください。")
             } catch {

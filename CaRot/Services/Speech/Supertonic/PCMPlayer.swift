@@ -13,6 +13,7 @@ final class PCMPlayer: PCMPlaying {
     private let node = AVAudioPlayerNode()
     private var active: (id: UUID, continuation: AsyncThrowingStream<SpeechEvent, Error>.Continuation)?
     private var startMonitor: Task<Void, Never>?
+    private var engineObserver: AudioEngineConfigurationObserver?
     init(engine: AVAudioEngine = AVAudioEngine()) {
         self.engine = engine
         engine.attach(node)
@@ -29,6 +30,12 @@ final class PCMPlayer: PCMPlaying {
         buffer.frameLength = buffer.frameCapacity
         pcm.samples.withUnsafeBufferPointer { source in channel.update(from: source.baseAddress!, count: source.count) }
         let id = UUID()
+        engineObserver = AudioEngineConfigurationObserver(engine: engine) { [weak self] in
+            Task { @MainActor in
+                guard let self, self.active?.id == id, !self.engine.isRunning else { return }
+                self.finish(id: id, event: .finished)
+            }
+        }
         do {
             try engine.connectNode(node, to: engine.mainMixerNode, format: format)
             engine.prepare()
@@ -38,6 +45,7 @@ final class PCMPlayer: PCMPlaying {
             }
             try node.playAudio()
         } catch {
+            engineObserver = nil
             node.stop(); engine.stop()
             throw error
         }
@@ -65,9 +73,16 @@ final class PCMPlayer: PCMPlaying {
     }
     private func finish(id: UUID, event: SpeechEvent) {
         guard let run = active, run.id == id else { return }
+        // A stopped engine can also trigger the playback completion callback.
+        let stoppedEarly = event == .finished && !engine.isRunning
         active = nil
+        engineObserver = nil
         startMonitor?.cancel(); startMonitor = nil
         node.stop(); engine.stop()
+        if stoppedEarly {
+            run.continuation.finish(throwing: ConversationServiceError.speechSynthesisFailed)
+            return
+        }
         run.continuation.yield(event); run.continuation.finish()
     }
 }

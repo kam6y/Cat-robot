@@ -5,7 +5,7 @@ import XCTest
 /// Taps a player node in an offline engine, so no microphone is needed.
 @MainActor
 final class SpeechCaptureTapTests: XCTestCase {
-    func testTapDeliversTheRecordedSamplesInBuffersThatOutliveTheCallback() async throws {
+    func testReadOnlyTapDeliversSamplesAndTimesInOrder() async throws {
         let source = try OfflineSource()
         let recorded = TapRecorder()
         try source.node.installCaptureTap(format: source.format) { buffer, time in
@@ -65,13 +65,14 @@ private final class OfflineSource {
     }
 }
 
-/// Keeps the buffers and reads them later, as the analyzer does.
+/// Takes a private copy during the callback, as the speech conversion path does.
 private final class TapRecorder: @unchecked Sendable {
     private let lock = NSLock()
     private var chunks: [(buffer: AVAudioPCMBuffer, sampleTime: AVAudioFramePosition)] = []
 
-    func append(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime) {
-        lock.withLock { chunks.append((buffer, time.sampleTime)) }
+    func append(_ buffer: AVReadOnlyAudioPCMBuffer, at time: AVAudioTime) {
+        let copy = AVAudioPCMBuffer(copying: buffer)
+        lock.withLock { chunks.append((copy, time.sampleTime)) }
     }
 
     var samples: [Float] {

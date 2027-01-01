@@ -57,8 +57,8 @@ iPhone アプリ（SwiftUI、iOS 27、Swift 6 の strict concurrency）
 - **聞き取り**: `AppleSpeechRecognizer`（Speech framework）、`SpeechAssetPreparer`、`AppleAudioSessionController`（割り込みと route の変更を知らせる）。
   - 会話中は Bluetooth の通話用経路（HFP）と再生用経路（A2DP）をどちらも許可する。A2DP のときは iPhone のマイクなど別の入力を使う。外部出力がないときは本体スピーカーを使う。
   - `AppleAudioSessionController` は `didBecomeInactiveNotification` のうちシステムが停止した場合だけを割り込みとして伝える。アプリ自身の停止は無視する。`resumptionRecommendationNotification` は再開の推奨を伝える。会話画面は割り込みや出力先の変更で一時停止し、推奨が届いてもタップを待つ。
-  - `routeConfigurationChange` は出力先を変えずに設定が変わったことを示すため、会話を一時停止しない。例えば A2DP では音声セッションの開始・停止だけでもこの通知が届く。
-  - `LiveSpeechCaptureDriver` は `installAudioTap` の読み取り専用バッファをコールバック内でコピーし、音声認識用の変換と発話終了判定に渡す。発話終了判定は別の worker で読むため、自分用にもう一度コピーする。
+  - `routeConfigurationChange` は出力先を変えずに設定が変わったことを示すため、会話を一時停止しない。例えば A2DP では音声セッションの開始・停止だけでもこの通知が届く。録音や再生の途中でエンジン自体が止まった場合は、`LiveSpeechCaptureDriver` と `PCMPlayer` がそれぞれエンジンの構成変更通知を受けて停止を検出し、失敗を知らせる。
+  - `LiveSpeechCaptureDriver` は `installAudioTap` の読み取り専用バッファを最初に発話終了判定へ渡す。新しい音声の到着を記録してから、並行して動く発話終了判定と音声認識用にそれぞれコピーする。
 
 ## 返答と会話の記録（Hermes）
 

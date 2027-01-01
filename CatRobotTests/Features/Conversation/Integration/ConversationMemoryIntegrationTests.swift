@@ -3,6 +3,7 @@ import XCTest
 @testable import CatRobot
 
 actor FakeConversationMemoryManager: ConversationMemoryManaging {
+    func selectChangedConnection() -> Bool { false }
     private var state: ConversationMemoryState
     private var listeners: [AsyncStream<ConversationMemoryState>.Continuation] = []
     private(set) var prepareCount = 0

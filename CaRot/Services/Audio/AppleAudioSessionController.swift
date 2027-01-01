@@ -265,6 +265,20 @@ private final class AudioSessionNotificationObservation: @unchecked Sendable {
     }
 }
 
+/// A hardware format change can stop one engine without changing the selected ports.
+/// Only schedule work here. AVFAudio must not tear down the engine on its notification queue.
+final class AudioEngineConfigurationObserver {
+    private let token: NSObjectProtocol
+
+    init(engine: AVAudioEngine, onChange: @escaping @Sendable () -> Void) {
+        token = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { _ in onChange() }
+    }
+
+    deinit { NotificationCenter.default.removeObserver(token) }
+}
+
 private final class LiveAudioSessionDriver: AudioSessionDriving {
     private let session: AVAudioSession
 

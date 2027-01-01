@@ -25,6 +25,87 @@ final class HermesConversationExitTests: XCTestCase {
     private static let unknown = FakeHermesServer.Reply.json(200,
         #"{"run_id":"stalled","status":"unknown","session_id":"catrobot-s1","admission_id":"adm_abc","execution_generation":7}"#)
 
+    func testClosingSettingsAfterSwitchingProfilesLeavesOldRecoveryAndReplyBehind() async throws {
+        let root = connection.endpoint.absoluteString
+        for (blocked, sleep) in [(true, false), (true, true), (false, false)] {
+            let suite = "profile-switch-\(UUID())"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let keys = HermesKeyStoresFake()
+            let profile = root + "/p/catrobot"
+            let delayed = DelayedProfileStore()
+            let settings = HermesConnectionSettings(defaults: defaults, credentials: { origin in
+                if origin == profile { return delayed }
+                return keys.store(for: origin)
+            })
+            try await settings.save(endpointText: root, apiKey: "client-key")
+            let server = FakeHermesServer(runs: [hermesAccepted("first"), hermesAccepted("stalled")],
+                polls: ["first": [hermesRun("first", "completed", output: "以前の返事")], "stalled": [Self.unknown]])
+            let records = InMemoryHermesSessionRecordStore()
+            let ids = ExitTestSequence(["catrobot-s1", "catrobot-s2"])
+            let service = HermesConversationService(connection: { await settings.connection() }, transport: server,
+                records: records, clock: SteppingHermesClock(), makeSessionID: { ids.next() })
+            let h = ConversationHarness(replyOverride: service, memory: service)
+            let clock = ManualRobotClock()
+            let app = ConversationAppCoordinator(viewModel: h.sut,
+                wakeLock: TestIdleTimerStorage(initialValue: false).makeWakeLock(),
+                idleSettings: ConversationIdleSettings(defaults: defaults), idleClock: clock)
+            app.beginConversation()
+            await app.waitForOperations()
+            await h.sut.submitTypedText("こんにちは")
+            XCTAssertEqual(h.sut.viewState.accessibleReply, "以前の返事")
+
+            app.openVoiceSettings(category: .hermesConnection)
+            await app.waitForOperations()
+            try await settings.save(endpointText: root + "/", apiKey: "rotated-key")
+            app.closeVoiceSettings()
+            await app.waitForOperations()
+            XCTAssertEqual(h.sut.viewState.accessibleReply, "以前の返事")
+            let original = await records.record
+            XCTAssertEqual(original?.sessionID, "catrobot-s1")
+            if blocked {
+                await h.sut.submitTypedText("続き")
+                XCTAssertTrue(h.sut.viewState.memoryState.blocksConversation)
+            }
+            let count = await server.requests.count
+            app.openVoiceSettings(category: .hermesConnection)
+            await app.waitForOperations()
+            if sleep { await clock.advance(by: 600) }
+            var draft = HermesConnectionSettings.Draft(endpointText: profile)
+            draft.apiKey = "robot-key"
+            let save = settings.beginSave(draft: draft)
+            await delayed.gate.waitUntilEntered()
+            app.closeVoiceSettings()
+            var finished = false
+            let closing = Task {
+                await app.waitForOperations()
+                finished = true
+            }
+            let early = await pollUntil(timeout: .milliseconds(50)) { finished }
+            XCTAssertFalse(early)
+            await delayed.gate.open()
+            try await save.value
+            await closing.value
+            if sleep {
+                XCTAssertEqual(app.inactivity.state, .sleeping)
+                XCTAssertEqual(h.sut.viewState.phase, .paused)
+                XCTAssertFalse(h.sut.viewState.memoryState.blocksConversation)
+                app.makeActions(openSettings: {}).toggleListening()
+                await app.waitForOperations()
+            }
+            XCTAssertEqual(h.sut.viewState.phase, .listening)
+            XCTAssertFalse(h.sut.viewState.memoryState.blocksConversation)
+            XCTAssertTrue(h.sut.viewState.allowsTypedSubmission)
+            XCTAssertNil(h.sut.viewState.accessibleReply)
+            let selected = await records.record
+            XCTAssertEqual(selected?.sessionID, "catrobot-s2")
+            XCTAssertEqual(selected?.origin, root + "/p/catrobot")
+            let requests = await server.requests
+            XCTAssertEqual(requests.count, count)
+            await h.sut.shutdown()
+        }
+    }
+
     func testUnknownRunPausesOnFirstResponseWithoutDiscardingTheConversation() async {
         let records = InMemoryHermesSessionRecordStore()
         let server = FakeHermesServer(runs: [hermesAccepted("stalled")], polls: ["stalled": [Self.unknown]])
