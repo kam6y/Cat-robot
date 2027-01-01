@@ -2,7 +2,7 @@
 
 2026-11-06 JST。[issue #23](https://github.com/kam6y/Cat-robot/issues/23)に対応し、main `7c03f693a6e3360bb03f32fa77ea07592c009451` から `codex/issue-23-neutral-history` を作成した。
 
-中立と判定した元の発話と「今の、ぼくに言った？」の読み上げが正常完了した往復を、既存の記憶サービスへ記録する。次の「言ったよ」が返答生成へ進んだ場合、元の話題と聞き返しを新セッションのinstructionsへ渡す。固定の聞き返し自体はLLM生成や利用回数の加算をしない。宛先判定・15秒・肯定/否定の振り分け、schema、モデル、Smart Turn、エフォート設定は変更していない。[設計](../superpowers/specs/2026-11-06-neutral-history-design.md)を参照。
+中立と判定した元の発話と「今の、ぼくに言った？」の読み上げが正常完了した往復を、既存の記憶サービスへ記録する。次の「言ったよ」が返答生成へ進んだ場合、元の話題と聞き返しを新セッションのinstructionsへ渡す。固定の聞き返し自体はLLM生成や利用回数の加算をしない。宛先判定・15秒・肯定/否定の振り分け、schema、モデル、Smart Turn、エフォート設定は変更していない。[設計](../archive/specs/2026-11-06-neutral-history-design.md)を参照。
 
 ## 検証
 

@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 
-/// CatRobotTests/Conversation/UI/CatFaceGeometryTests.swift と同じ判定を、同じ製品ヘルパーで行う。
+/// CatRobotTests/Features/Face/CatFaceGeometryTests.swift と同じ判定を、同じ製品ヘルパーで行う。
 enum GeometryCheck {
     static let asymmetricExpressions: Set<FaceExpression> = [.curious, .thinking]
 

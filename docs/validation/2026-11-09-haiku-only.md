@@ -1,6 +1,6 @@
 # Haiku-only validation（端末内モデルの削除と Haiku への一本化、issue #30）
 
-対象は [issue #30](https://github.com/kam6y/Cat-robot/issues/30)、設計は [2026-11-09 の spec](../superpowers/specs/2026-11-09-haiku-only-design.md)、手順は [実装計画](../superpowers/plans/2026-11-09-haiku-only.md)。main `7913e157a0a310b5064b3779620e006f11e87159` から `codex/issue-30-haiku-only` を作り、Codex と Claude が Driver／Navigator を交代しながら進めた。Task 4 の実モデル受入は 2026-11-09 の候補 `080e760025edb37b4a86e0c82e07c89717cb10ea`（文書を除く compiled 入力 296 ファイルの digest `50790fe8a4e67b9b465d0468ff4669be7f521c5c41bea52c79fe02a706fbc22f`、文書込み 298 ファイルの digest `118e22d278bed054c019fb765917f06457c1bf325f37bea88a0d1dfa30b5a82a`）に対するもの。証跡は `/private/tmp/cat-issue30-haiku-20261109/` の Task 別の記録・receipt・検証 JSON にある。
+対象は [issue #30](https://github.com/kam6y/Cat-robot/issues/30)、設計は [2026-11-09 の spec](../specs/2026-11-09-haiku-only-design.md)、手順は [実装計画](../archive/plans/2026-11-09-haiku-only.md)。main `7913e157a0a310b5064b3779620e006f11e87159` から `codex/issue-30-haiku-only` を作り、Codex と Claude が Driver／Navigator を交代しながら進めた。Task 4 の実モデル受入は 2026-11-09 の候補 `080e760025edb37b4a86e0c82e07c89717cb10ea`（文書を除く compiled 入力 296 ファイルの digest `50790fe8a4e67b9b465d0468ff4669be7f521c5c41bea52c79fe02a706fbc22f`、文書込み 298 ファイルの digest `118e22d278bed054c019fb765917f06457c1bf325f37bea88a0d1dfa30b5a82a`）に対するもの。証跡は `/private/tmp/cat-issue30-haiku-20261109/` の Task 別の記録・receipt・検証 JSON にある。
 
 ## 確認済みの実装
 

@@ -21,10 +21,10 @@ build_dir="${FACE_RENDER_BUILD_DIR:-/private/tmp/cat-face-render}"
 mkdir -p "$build_dir"
 
 product_files=(
-  CatRobot/Conversation/UI/CatFaceShapes.swift
-  CatRobot/Conversation/UI/CatFaceAppearance.swift
-  CatRobot/Conversation/UI/CatFaceRenderer.swift
-  CatRobot/Conversation/UI/CatFaceView.swift
+  CaRot/Features/Face/CatFaceShapes.swift
+  CaRot/Features/Face/CatFaceAppearance.swift
+  CaRot/Features/Face/CatFaceRenderer.swift
+  CaRot/Features/Face/CatFaceView.swift
 )
 
 swiftc -swift-version 6 -O \

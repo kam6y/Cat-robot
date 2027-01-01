@@ -3,8 +3,8 @@
 set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/.." && pwd)"
 native_root="$repo_root/native/japanese-pronunciation"
-asset_root="$repo_root/CatRobot/LocalAssets/JPreprocess"
-manifest="$repo_root/CatRobot/Resources/jpreprocess-manifest.json"
+asset_root="$repo_root/CaRot/LocalAssets/JPreprocess"
+manifest="$repo_root/CaRot/Resources/jpreprocess-manifest.json"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/.build/jpreprocess}"
 export IPHONEOS_DEPLOYMENT_TARGET=27.0
 export PYTHONDONTWRITEBYTECODE=1

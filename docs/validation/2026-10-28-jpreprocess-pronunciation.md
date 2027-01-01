@@ -77,4 +77,4 @@ F1・8 stepsで原文と変換文を合成した。乱数状態の同一性は�
 - XCFrameworkが公開するCモジュールを使い、重複する手動のSwift検索経路は削除した。実コンパイルとgenerator契約で確認した。
 - 辞書の曖昧読み、URL直後の日本語までの保護、mmap最適化、旧仮名の対応などは [レビュー採否](data/2026-10-28-jpreprocess-pronunciation/review-reception.md) に記録した。
 
-固定辞書archive SHA-256: `8a930bbc57bf4adcf521d53544c7dc9ab8ab3aa997a591b1b1608dc5539017b8`。固定ソース・依存ライセンス・再作成手順は [PROVENANCE](../../CatRobot/Vendor/JPreprocess/PROVENANCE.md) と [README](../../README.md#日本語の読み変換の準備) を参照。
+固定辞書archive SHA-256: `8a930bbc57bf4adcf521d53544c7dc9ab8ab3aa997a591b1b1608dc5539017b8`。固定ソース・依存ライセンス・再作成手順は [PROVENANCE](../../CaRot/Vendor/JPreprocess/PROVENANCE.md) と [README](../guides/voice-assets.md#日本語の読み変換の準備) を参照。

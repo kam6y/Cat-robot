@@ -1,6 +1,6 @@
 # 挙動を保つリファクタリングの検証（2026-11-07）
 
-基点: `3699ef13ab527fb17b154a4f33b109482c54299f`（main、#29 統合後）。作業ブランチ: `codex/refactor-20261107`。設計: [確定設計](../superpowers/specs/2026-11-07-behavior-preserving-refactor-design.md)（`94978c51`）。計画: [実装計画](../superpowers/plans/2026-11-07-behavior-preserving-refactor.md)（`9341836f`）。
+基点: `3699ef13ab527fb17b154a4f33b109482c54299f`（main、#29 統合後）。作業ブランチ: `codex/refactor-20261107`。設計: [確定設計](../archive/specs/2026-11-07-behavior-preserving-refactor-design.md)（`94978c51`）。計画: [実装計画](../archive/plans/2026-11-07-behavior-preserving-refactor.md)（`9341836f`）。
 
 この記録は作業中に追記する。完了していない task の結果は書かない。
 

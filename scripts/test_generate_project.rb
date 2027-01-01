@@ -7,7 +7,8 @@ require "pathname"
 require "rbconfig"
 require "rexml/document"
 require "rexml/xpath"
-require "rubygems"
+# Use the pinned version even when CocoaPods has installed a newer one.
+gem "xcodeproj", "1.27.0"
 require "xcodeproj"
 
 ROOT = Pathname.new(__dir__).join("..").expand_path
@@ -15,8 +16,7 @@ GENERATOR = ROOT.join("scripts/generate_project.rb")
 PROJECT_PATH = ROOT.join("CatRobot.xcodeproj")
 PBXPROJ_PATH = PROJECT_PATH.join("project.pbxproj")
 SCHEME_PATH = PROJECT_PATH.join("xcshareddata/xcschemes/CatRobot.xcscheme")
-REQUIRED_XCODEPROJ_VERSION = Gem::Version.new("1.27.0")
-APP_PROBE_ROOT = ROOT.join("CatRobot/ProjectGeneratorContractProbe")
+APP_PROBE_ROOT = ROOT.join("CaRot/ProjectGeneratorContractProbe")
 TEST_PROBE_ROOT = ROOT.join("CatRobotTests/ProjectGeneratorContractProbe")
 APP_PROBE_PATHS = [
   APP_PROBE_ROOT.join("Zebra.swift"),
@@ -68,17 +68,13 @@ ensure
   run_generator!
 end
 
-assert(
-  Gem::Version.new(Xcodeproj::VERSION) == REQUIRED_XCODEPROJ_VERSION,
-  "expected xcodeproj 1.27.0, found #{Xcodeproj::VERSION}"
-)
 assert(GENERATOR.file?, "scripts/generate_project.rb is missing")
 
 run_generator!
 assert(PBXPROJ_PATH.file?, "generated project.pbxproj is missing")
 assert(SCHEME_PATH.file?, "generated shared scheme is missing")
 
-info = Xcodeproj::Plist.read_from_path(ROOT.join("CatRobot/Resources/Info.plist").to_s)
+info = Xcodeproj::Plist.read_from_path(ROOT.join("CaRot/Resources/Info.plist").to_s)
 assert(info["NSLocalNetworkUsageDescription"] == "返事に使う Hermes の接続先が同じネットワーク上にあるときに、その接続先へ HTTPS で接続します。開発用の診断では、同じネットワーク上の Mac にある検証用 relay へ接続します。", "the explicit Info.plist must carry the Hermes local network description")
 assert(info["NSCameraUsageDescription"] == "顔の向きはiPhone内で判定します。「これを見て」などの依頼に答えるため、前面カメラの写真を1枚、設定したHermesに送ります。", "camera prompt explains on-device face processing and the requested photo sent to Hermes")
 reason = info["NSBluetoothAlwaysUsageDescription"]
@@ -126,13 +122,20 @@ app.build_configurations.each do |configuration|
   assert(settings["PRODUCT_BUNDLE_IDENTIFIER"] == "com.kamby.CatRobot", "wrong app bundle identifier")
   assert(settings["PRODUCT_MODULE_NAME"] == "CatRobot", "wrong Swift module name")
   assert(settings["GENERATE_INFOPLIST_FILE"] == "NO", "app must use the explicit Info.plist")
-  assert(settings["INFOPLIST_FILE"] == "CatRobot/Resources/Info.plist", "wrong Info.plist path")
+  assert(settings["INFOPLIST_FILE"] == "CaRot/Resources/Info.plist", "wrong Info.plist path")
 end
 
 tests.build_configurations.each do |configuration|
   settings = configuration.build_settings
   assert(settings["PRODUCT_BUNDLE_IDENTIFIER"] == "com.kamby.CatRobotTests", "wrong test bundle identifier")
   assert(settings["TEST_HOST"] == "$(BUILT_PRODUCTS_DIR)/CatRobot.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/CatRobot", "wrong test host")
+end
+
+# Every Swift file must be built exactly once by its own target, even after a move.
+{ app => "CaRot", tests => "CatRobotTests" }.each do |target, folder|
+  sources = target.source_build_phase.files_references.map { |ref| ref.real_path.to_s }.sort
+  files = Dir[ROOT.join(folder, "**/*.swift").to_s].sort
+  assert(!files.empty? && sources == files, "source membership differs from #{folder}/")
 end
 
 # 寝顔と起動コントロール。音声モデル・Hermes・Bluetooth・追加の権限を含めない。
@@ -144,15 +147,15 @@ embed = app.copy_files_build_phases.find { |phase| phase.files_references.includ
 assert(embed && embed.symbol_dst_subfolder_spec == :plug_ins, "CaRotWidgets must be embedded in the app's PlugIns")
 assert(widget.source_build_phase.files_references.map { |reference| reference.real_path.relative_path_from(ROOT).to_s }.sort == %w[
   CaRotWidgets/CaRotWidgets.swift
-  CatRobot/App/OpenCaRotIntent.swift
-  CatRobot/Conversation/Face/FaceExpression.swift
-  CatRobot/Conversation/Face/MouthPose.swift
-  CatRobot/Conversation/UI/CatFaceAppearance.swift
-  CatRobot/Conversation/UI/CatFaceRenderer.swift
-  CatRobot/Conversation/UI/CatFaceShapes.swift
-  CatRobot/Conversation/UI/CatFaceView.swift
-  CatRobot/Conversation/UI/SleepingCatFace.swift
-], "CaRotWidgets must compile only the widget, shared control intent and face drawing")
+  CaRot/App/OpenCaRotIntent.swift
+  CaRot/Features/Face/FaceExpression.swift
+  CaRot/Features/Face/MouthPose.swift
+  CaRot/Features/Face/CatFaceAppearance.swift
+  CaRot/Features/Face/CatFaceRenderer.swift
+  CaRot/Features/Face/CatFaceShapes.swift
+  CaRot/Features/Face/CatFaceView.swift
+  CaRot/Features/Face/SleepingCatFace.swift
+].sort, "CaRotWidgets must compile only the widget, shared control intent and face drawing")
 symbols = widget.resources_build_phase.files_references
 assert(symbols.size == 1 && symbols.first.real_path == ROOT.join("CaRotWidgets/ControlSymbols.xcassets"),
        "CaRotWidgets must bundle only the control symbol catalog")
@@ -217,7 +220,7 @@ with_probe_sources do
   probe_tests = probe_targets.fetch("CatRobotTests")
 
   assert(
-    probe_source_paths(probe_app, APP_PROBE_ROOT) == APP_PROBE_PATHS.map { |path| path.relative_path_from(ROOT.join("CatRobot")).to_s }.sort,
+    probe_source_paths(probe_app, APP_PROBE_ROOT) == APP_PROBE_PATHS.map { |path| path.relative_path_from(ROOT.join("CaRot")).to_s }.sort,
     "app source probe paths are not recursively discovered in sorted order"
   )
   assert(
